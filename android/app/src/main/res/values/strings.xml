@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ⛔ 反诈合规：所有文案必须把"屏幕将被谁看到、怎么停"讲清楚，
+         禁止使用"远程助手/优化工具"这类隐瞒用途的措辞（RustDesk 教训）。 -->
+    <string name="app_name">ControlWall 被控端</string>
+
+    <string name="accessibility_summary">接收局域网主控端的鼠标/手势指令</string>
+    <string name="accessibility_description">ControlWall 被控端（局域网屏幕共享）。开启后，同一局域网内您主动连接的 ControlWall 主控端可以把鼠标移动、点击、滑动手势注入到本机。本服务不读取屏幕内容、不联网上传任何数据；关闭本开关或停止屏幕共享后立即失效。</string>
+
+    <string name="consent_title">开启屏幕共享？</string>
+    <string name="consent_message">开启后，本机屏幕画面将实时共享给【同一局域网内】的 ControlWall 主控端，该主控端还可以向本机注入鼠标点击和滑动手势。\n\n· 只在局域网内可见，无法从公网连接\n· 系统栏会常驻"正在共享屏幕"通知，随时可一键停止\n· 停止后立即断开所有观看者</string>
+    <string name="consent_confirm">我已知晓，开启共享</string>
+    <string name="consent_cancel">取消</string>
+
+    <string name="notif_channel">屏幕共享状态</string>
+    <string name="notif_title">正在共享屏幕（ControlWall）</string>
+    <string name="notif_text">%1$d 台主控端正在观看 · 点按停止共享</string>
+    <string name="notif_text_idle">等待局域网主控端连接 · 点按停止共享</string>
+
+    <string name="tv_status_off">屏幕共享未开启</string>
+    <string name="tv_status_on">正在共享屏幕：%1$s</string>
+    <string name="btn_start">开启屏幕共享</string>
+    <string name="btn_stop">停止共享</string>
+    <string name="tv_accessibility_hint">远程鼠标/手势需要开启无障碍服务（用途见下方说明，开启后本服务不读取屏幕内容）：</string>
+    <string name="btn_open_a11y">去系统设置开启无障碍</string>
+    <string name="tv_a11y_state_on">无障碍已开启（可远程手势）</string>
+    <string name="tv_a11y_state_off">无障碍未开启（仅观看画面）</string>
+    <string name="tv_privacy">· 只监听局域网（UDP 27611 应答 + HTTP 27610），无公网 ID、无中继、无穿透\n· 系统不会向您申请通讯录/短信/存储等任何敏感权限\n· 端口与协议与 Windows 版被控端完全一致</string>
+</resources>

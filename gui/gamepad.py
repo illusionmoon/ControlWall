@@ -1,0 +1,379 @@
+# -*- coding: utf-8 -*-
+"""主控端「真手柄」——插在 1 号机上的物理手柄，同时驱动所有被控机的虚拟手柄。
+
+为什么用 ctypes 直调 XInput 而不是装 pygame/inputs
+------------------------------------------------
+* XInput 是 Windows 系统自带（xinput1_4.dll），打包进 exe 不需要额外依赖，
+  装了也不会有 DLL 找不到的打包事故。
+* 轮询延迟可控（默认 120Hz），不像 SDL 那样要先 pump 事件队列。
+* 覆盖 Xbox 360 / Xbox One / Xbox Series 以及绝大多数国产手柄的 XInput 模式。
+
+数据流
+------
+  GamepadPoller(线程)  --stateChanged-->  PadBroadcaster  --HTTP /input-->  各被控机
+  每帧发的是**整包状态** {"op":"pad", buttons:[...], lt,rt,lx,ly,rx,ry}，
+  被控端 agent 的 _pad_apply 会先 neutral() 再全量写入，丢包也能自愈。
+
+防卡原则（与虚拟手柄端一致）
+----------------------------
+* 松手/停止/断连/关窗 —— 一律补发 pad_reset（被控端回中，角色不会一直跑）
+* 状态没变化也每 500ms 重发一次（续命被控端 10s 看门狗 + 修复被丢弃的包）
+"""
+from __future__ import annotations
+
+import ctypes
+import time
+from typing import Callable, Optional
+
+from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
+                               QPushButton, QRadioButton, QVBoxLayout)
+
+from .input import InputSender
+
+# ---------------------------------------------------------------- XInput
+_DLL_NAMES = ("xinput1_4", "xinput1_3", "xinput9_1_0", "xinput1_2")
+
+
+class _XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", ctypes.c_ushort),
+        ("bLeftTrigger", ctypes.c_ubyte),
+        ("bRightTrigger", ctypes.c_ubyte),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+
+class _XINPUT_STATE(ctypes.Structure):
+    _fields_ = [("dwPacketNumber", ctypes.c_ulong),
+                ("Gamepad", _XINPUT_GAMEPAD)]
+
+
+# XInput 位掩码 -> agent/pad.py 认识的键名（norm_btn 能直接吃下）
+_BTN_BITS = [
+    (0x0001, "dpad_up"), (0x0002, "dpad_down"),
+    (0x0004, "dpad_left"), (0x0008, "dpad_right"),
+    (0x0010, "start"), (0x0020, "back"), (0x0400, "guide"),
+    (0x0040, "ls"), (0x0080, "rs"),
+    (0x0100, "lb"), (0x0200, "rb"),
+    (0x1000, "a"), (0x2000, "b"), (0x4000, "x"), (0x8000, "y"),
+]
+
+_THUMB_DZ = 7849        # XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE（右摇杆同值）
+_TRIGGER_DZ = 30        # 扳机轻触死区
+
+
+def _norm_thumb(v: int) -> float:
+    v = max(-32768, min(32767, int(v)))
+    if abs(v) < _THUMB_DZ:
+        return 0.0
+    sign = 1 if v > 0 else -1
+    span = 32767 - _THUMB_DZ
+    return max(-1.0, min(1.0, sign * (abs(v) - _THUMB_DZ) / span))
+
+
+class XInput:
+    """XInput 薄封装；取不到 DLL 时 available=False，界面给出明确提示。"""
+
+    def __init__(self) -> None:
+        self.dll = None
+        self.name = ""
+        self.error = ""
+        for n in _DLL_NAMES:
+            try:
+                d = ctypes.WinDLL(n)          # type: ignore[attr-defined]
+                d.XInputGetState.restype = ctypes.c_uint
+                d.XInputGetState.argtypes = [ctypes.c_uint,
+                                             ctypes.POINTER(_XINPUT_STATE)]
+                self.dll, self.name = d, n
+                break
+            except Exception as e:
+                self.error = f"{n}: {e}"
+        self._st = _XINPUT_STATE()
+
+    @property
+    def available(self) -> bool:
+        return self.dll is not None
+
+    def read(self, index: int) -> Optional[dict]:
+        """读一个玩家号（0~3）的状态；未连接返回 None。"""
+        if not self.available:
+            return None
+        if self.dll.XInputGetState(index, ctypes.byref(self._st)) != 0:
+            return None
+        g = self._st.Gamepad
+        btns = [name for bit, name in _BTN_BITS if g.wButtons & bit]
+        lt = 0 if g.bLeftTrigger < _TRIGGER_DZ else g.bLeftTrigger / 255.0
+        rt = 0 if g.bRightTrigger < _TRIGGER_DZ else g.bRightTrigger / 255.0
+        return {
+            "buttons": btns,
+            "lt": round(min(1.0, lt), 3), "rt": round(min(1.0, rt), 3),
+            "lx": round(_norm_thumb(g.sThumbLX), 3),
+            "ly": round(_norm_thumb(g.sThumbLY), 3),
+            "rx": round(_norm_thumb(g.sThumbRX), 3),
+            "ry": round(_norm_thumb(g.sThumbRY), 3),
+        }
+
+
+def connected_indices(x: XInput) -> list:
+    return [i for i in range(4) if x.read(i) is not None]
+
+
+# ---------------------------------------------------------------- 轮询线程
+class GamepadPoller(QThread):
+    """固定频率轮询物理手柄，状态变化立刻上报，静止时 500ms 续命一包。"""
+
+    stateChanged = Signal(dict)     # 完整状态包
+    lostConnection = Signal()       # 手柄掉了（必须让远端回中）
+
+    def __init__(self, index: int = 0, hz: int = 120, parent=None) -> None:
+        super().__init__(parent)
+        self.index = index
+        self.hz = max(30, min(240, int(hz)))
+        self._x = XInput()
+        self._stop = False
+
+    def xinput(self) -> XInput:
+        return self._x
+
+    def stop(self) -> None:
+        self._stop = True
+        self.wait(1500)
+
+    def run(self) -> None:
+        if not self._x.available:
+            return
+        last: Optional[dict] = None
+        last_beat = 0.0
+        missed = 0
+        interval = 1.0 / self.hz
+        while not self._stop:
+            st = self._x.read(self.index)
+            if st is None:
+                missed += 1
+                if missed >= 30 and last is not None:
+                    self.lostConnection.emit()
+                    last = None
+                time.sleep(0.05)
+                continue
+            missed = 0
+            now = time.time()
+            if st != last or now - last_beat > 0.5:
+                last, last_beat = st, now
+                self.stateChanged.emit(st)
+            time.sleep(interval)
+
+
+# ---------------------------------------------------------------- 广播器
+class PadBroadcaster(QObject):
+    """把一包手柄状态同时发给若干台被控机（每台一条 keep-alive 连接）。"""
+
+    def __init__(self, token: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.token = token or ""
+        self._senders: dict = {}
+
+    def set_token(self, token: str) -> None:
+        self.token = token or ""
+
+    def _sender(self, base: str) -> InputSender:
+        s = self._senders.get(base)
+        if s is None:
+            s = InputSender(base, self.token)
+            self._senders[base] = s
+        return s
+
+    def dispatch(self, bases: list, st: dict) -> None:
+        op = {"op": "pad"}
+        if self.token:
+            op["token"] = self.token
+        op.update(st)
+        for b in bases:
+            try:
+                self._sender(b).send(op)
+            except Exception:
+                pass
+
+    def reset(self, bases: Optional[list] = None) -> None:
+        """回中：停止控制/切换目标/关窗都必须调，否则远端角色会一直跑。"""
+        targets = bases if bases is not None else list(self._senders.keys())
+        for b in targets:
+            try:
+                s = self._senders.get(b) or InputSender(b, self.token)
+                s.send({"op": "pad_reset"})
+            except Exception:
+                pass
+
+    def drop(self, keep: list) -> None:
+        """目标列表变了：给不再控制的机器补发回中，再回收连接。"""
+        keep = set(keep)
+        for b in list(self._senders.keys()):
+            if b not in keep:
+                self.reset([b])
+                self._senders.pop(b, None)
+
+    def close(self) -> None:
+        self.reset()
+        self._senders.clear()
+
+
+# ---------------------------------------------------------------- 面板
+class GamepadPanel(QDialog):
+    """主控手柄面板：选玩家号、选目标（全部/仅焦点）、看实时状态。"""
+
+    def __init__(self,
+                 hosts_provider: Callable[[], list],
+                 focus_provider: Callable[[], Optional[str]],
+                 token: str = "",
+                 parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("主控手柄（真手柄 → 被控机虚拟手柄）")
+        self.setWindowFlags(self.windowFlags() | Qt.Tool)
+        self.resize(420, 320)
+
+        self._hosts_provider = hosts_provider
+        self._focus_provider = focus_provider
+        self._bases: list = []
+        self._running = False
+        self.poller: Optional[GamepadPoller] = None
+        self.bcast = PadBroadcaster(token, self)
+        self._last_state: Optional[dict] = None
+
+        v = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("玩家号："))
+        self.cb_index = QComboBox()
+        self.cb_index.addItems(["玩家 1", "玩家 2", "玩家 3", "玩家 4"])
+        row.addWidget(self.cb_index)
+        self.b_scan = QPushButton("检测")
+        self.b_scan.clicked.connect(self._scan)
+        row.addWidget(self.b_scan)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self.rb_all = QRadioButton("广播到全部被控机（一台手柄同时开所有机器）")
+        self.rb_focus = QRadioButton("只控制当前焦点机")
+        self.rb_all.setChecked(True)
+        self.rb_all.toggled.connect(self._retarget)
+        v.addWidget(self.rb_all)
+        v.addWidget(self.rb_focus)
+
+        self.b_toggle = QPushButton("▶ 启用手柄控制")
+        self.b_toggle.clicked.connect(self.toggle)
+        v.addWidget(self.b_toggle)
+
+        self.lb_state = QLabel("（未启用）")
+        self.lb_state.setStyleSheet("font-family:Consolas,monospace; font-size:12px")
+        self.lb_state.setWordWrap(True)
+        v.addWidget(self.lb_state, 1)
+
+        tip = QLabel("手柄插在主控机上；被控机上不需要插任何东西。\n"
+                     "停止/关窗/手柄脱落都会自动给全部被控机发回中，不会卡摇杆。")
+        tip.setStyleSheet("color:#6b7f99; font-size:11px")
+        tip.setWordWrap(True)
+        v.addWidget(tip)
+
+        self._scan()
+
+    # ------------------------------------------------------------ 目标
+    def _current_bases(self) -> list:
+        hosts = self._hosts_provider() or []
+        bases = [str(h.get("url", "")).strip() for h in hosts
+                 if str(h.get("url", "")).strip()]
+        if self.rb_focus.isChecked():
+            f = self._focus_provider()
+            return [f] if f else []
+        return bases
+
+    def _retarget(self) -> None:
+        if not self._running:
+            return
+        new = self._current_bases()
+        self.bcast.drop(new)          # 不再控制的机器先回中
+        self._bases = new
+        if not new:
+            self.lb_state.setText("没有可用目标（全播模式需要先添加被控机；"
+                                  "焦点模式需要先双击进入某一台）")
+
+    # ------------------------------------------------------------ 启停
+    def _scan(self) -> None:
+        x = XInput()
+        if not x.available:
+            self.lb_state.setText(f"读不到 XInput（{x.error}）。\n"
+                                  f"请把手柄插好，并确认它是 XInput 模式。")
+            self.b_toggle.setEnabled(False)
+            return
+        idxs = connected_indices(x)
+        if not idxs:
+            self.lb_state.setText("未检测到手柄。插上 Xbox/国产手柄后再点「检测」。")
+        else:
+            self.cb_index.setCurrentIndex(idxs[0])
+            self.lb_state.setText(f"检测到玩家号：{[i + 1 for i in idxs]}")
+        self.b_toggle.setEnabled(True)
+
+    def toggle(self) -> None:
+        self.stop() if self._running else self.start()
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._bases = self._current_bases()
+        if not self._bases:
+            self.lb_state.setText("没有可用目标：先添加被控机，或先双击进入焦点机。")
+            return
+        self.poller = GamepadPoller(self.cb_index.currentIndex(), 120, self)
+        if not self.poller.xinput().available:
+            self.lb_state.setText("XInput 不可用，无法读取手柄。")
+            self.poller = None
+            return
+        self.poller.stateChanged.connect(self._on_state)
+        self.poller.lostConnection.connect(self._on_lost)
+        self.poller.start()
+        self._running = True
+        self.b_toggle.setText("■ 停止手柄控制")
+        self.lb_state.setText(f"已启用 → {len(self._bases)} 台目标，等待手柄输入…")
+
+    def stop(self) -> None:
+        if self.poller is not None:
+            self.poller.stop()
+            self.poller = None
+        self.bcast.reset(self._bases)
+        self._running = False
+        self.b_toggle.setText("▶ 启用手柄控制")
+        self.lb_state.setText("（已停止，已给所有目标发回中）")
+
+    # ------------------------------------------------------------ 状态
+    def _on_state(self, st: dict) -> None:
+        self._last_state = st
+        self._bases = self._current_bases()
+        if not self._bases:
+            self.lb_state.setText("目标列表为空（被控机被删了？）")
+            return
+        self.bcast.dispatch(self._bases, st)
+        btn = ",".join(st["buttons"]) or "—"
+        self.lb_state.setText(
+            f"目标 {len(self._bases)} 台\n"
+            f"按键：{btn}\n"
+            f"LT {st['lt']:.2f}  RT {st['rt']:.2f}\n"
+            f"左摇杆 ({st['lx']:.2f}, {st['ly']:.2f})   "
+            f"右摇杆 ({st['rx']:.2f}, {st['ry']:.2f})")
+
+    def _on_lost(self) -> None:
+        self.bcast.reset(self._bases)
+        self.lb_state.setText("手柄已断开 —— 已给所有被控机发回中。\n"
+                              "重新插好后点「检测」再启用。")
+        self._running = False
+        self.b_toggle.setText("▶ 启用手柄控制")
+
+    # ------------------------------------------------------------ 生命周期
+    def closeEvent(self, ev) -> None:
+        self.stop()
+        self.bcast.close()
+        super().closeEvent(ev)
+
+    def reject(self) -> None:
+        self.close()

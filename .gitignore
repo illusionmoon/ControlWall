@@ -1,0 +1,43 @@
+# Python 虚拟环境与缓存
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# PyInstaller 构建产物（由构建脚本生成，不进版本库）
+build/
+dist/
+
+# 日志、临时数据与测试中间产物
+*.log
+*.npy
+*.tmp
+*.bak
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Gradle 构建缓存
+android/.gradle/
+android/local.properties
+
+# tools 下以 _ 开头的临时测试产物（脚本本身保留）
+tools/_*.png
+tools/_*.bin
+tools/_*.h264
+tools/_*.avi
+tools/_*.csv
+tools/_*.txt
+tools/_*.json
+tools/_*.npy
+tools/_*.bak
+
+# 本地 IDE / 编辑器
+.vscode/
+.idea/
+*.sublime-workspace

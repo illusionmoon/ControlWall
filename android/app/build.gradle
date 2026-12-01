@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.camerawall.agent'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.camerawall.agent"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// ⛔ 零第三方依赖：HTTP 服务、JSON、UDP 发现全部手写（agent.py 同思路），
+//    反诈合规的一个要点就是包体干净、权限最少 —— 多一个 SDK 就多一分被
+//    应用市场/反诈引擎标记为"可疑远程控制"的特征。
+dependencies {
+}
