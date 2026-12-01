@@ -719,6 +719,7 @@ class _PingWorker(QThread):
     """每 2 秒 GET /status 测一次指令 RTT（HUD 显示用）。"""
 
     rtt = Signal(float)                  # 毫秒；-1 = 失联
+    controlCount = Signal(int)           # 正在控制这台被控端的主控数（含自己）
 
     def __init__(self, base: str, parent=None) -> None:
         super().__init__(parent)
@@ -730,6 +731,7 @@ class _PingWorker(QThread):
 
     def run(self) -> None:                 # pragma: no cover - 线程体
         import http.client
+        import json as _json
         from urllib.parse import urlparse
         u = urlparse(self._base if "://" in self._base else "http://" + self._base)
         host, port = u.hostname or "127.0.0.1", u.port or 27610
@@ -740,8 +742,15 @@ class _PingWorker(QThread):
                 conn = http.client.HTTPConnection(host, port, timeout=2)
                 try:
                     conn.request("GET", "/status")
-                    conn.getresponse().read()
+                    body = conn.getresponse().read()
                     ms = (time.perf_counter() - t0) * 1000
+                    # 顺带解析控制者数量（多主控争抢提示用）
+                    try:
+                        st = _json.loads(body.decode("utf-8") or "{}")
+                        n_ctrl = int((st.get("peers") or {}).get("control", 0) or 0)
+                        self.controlCount.emit(n_ctrl)
+                    except Exception:
+                        pass
                 finally:
                     conn.close()
             except Exception:
@@ -1103,7 +1112,7 @@ def probe_h264_endpoint(base: str):
     u = urlparse(base if "://" in base else "http://" + base)
     conn = http.client.HTTPConnection(u.hostname or "127.0.0.1",
                                       u.port or 27610, timeout=5)
-    path = (u.path or "/stream") + "?codec=h264&fps=60"
+    path = (u.path or "/stream") + "?codec=h264&fps=30"
     conn.request("GET", path)
     resp = conn.getresponse()
     # 200 = 流已开始（立刻断即可，被控端会自己注销）
@@ -1283,6 +1292,7 @@ class RemoteWindow(QMainWindow):
         # HUD：fps / 码率 / RTT（RustDesk/Parsec 都常显连接质量）
         self._ping = _PingWorker(self._base())
         self._ping.rtt.connect(self._on_rtt)
+        self._ping.controlCount.connect(self._on_control_count)
         self._ping.start()
         self._hud_timer = QTimer(self)
         self._hud_timer.timeout.connect(self._update_hud)
@@ -1364,18 +1374,20 @@ class RemoteWindow(QMainWindow):
             self._fps_group.addAction(a)
             qm.addAction(a)
             self._fps_actions[_n] = a
-        # ---- 原画 60fps：H.264 硬编（RustDesk/Parsec 同级方案）----
+        # ---- 原画：H.264 硬编（RustDesk/Parsec 同级方案）----
         #      JPEG 逐帧全量的画质/帧率上限是 CPU 与带宽双约束下的收敛值；
-        #      H.264 硬编走 NVENC + 帧间增量，同样局域网下能给到 60fps 原画。
+        #      H.264 硬编走 NVENC + 帧间增量，同样局域网下画质更优。
         #      ⛔ 需要两边都是新 exe（被控端 10-21 起带 /stream?codec=h264）；
         #         本机没显卡硬编时自动隐藏该项（回落就是现有 JPEG 模式）。
+        #      ⛔ 帧率 30 不是 60：主控端渲染 CPU 转换限 ~30fps（见 h264view.py），
+        #         请求 60 会卡退主控端（2026-12-02 用户报）。
         qm.addSeparator()
-        self.act_h264 = QAction("原画 60fps（H.264 硬编）", self,
+        self.act_h264 = QAction("原画 30fps（H.264 硬编）", self,
                                 checkable=True)
         self.act_h264.setChecked(False)
         self.act_h264.setToolTip(
             "H.264 硬编 + 帧间增量：色彩无损、带宽只有 JPEG 的 1/3。\n"
-            "实验性：主控端色彩转换目前限 ~20fps（1080p），60fps 渲染待优化。"
+            "主控端渲染目前限 ~30fps（1080p），按 30fps 推流以免卡顿。\n"
             "被控端没显卡或程序旧时自动回落")
         self.act_h264.setVisible(bool(_H264_OK))
         self.act_h264.toggled.connect(self.set_h264_mode)
@@ -1795,7 +1807,12 @@ class RemoteWindow(QMainWindow):
         self.view = v
         self.setCentralWidget(v)
         _dbg("set_h264_mode: starting h264 stream")
-        v.start(base + "/stream?fps=60&codec=h264", 60)
+        # ⛔⛔ 帧率 60→30（2026-12-02）：主控端渲染走 CPU 转换 NV12→RGB
+        #    （1080p 约 30ms/帧，物理上限 ~30fps），却请求 fps=60 —— 被控端
+        #    按 60fps 推全尺寸 H.264，主控端解码跟不上，堆积到 UI 卡死、
+        #    甚至把整墙拖到「未响应」（用户报"硬编码 60 帧卡退主控端"）。
+        #    30fps 与渲染能力匹配，不卡也不糊。
+        v.start(base + "/stream?fps=30&codec=h264", 30)
         v.setFocus()
         self.statusBar().showMessage(
             "原画模式已开启（H.264 硬编，实验性 ~20fps）—— 想回去就再点"
@@ -2341,6 +2358,12 @@ class RemoteWindow(QMainWindow):
         self._clip_pusher = None         # 图片推送线程（绝不占用 UI 线程）
         self._clip_pending = None        # 待发内容（只留最新一张，见 _push_async）
         self._clip_writing = False       # 正在写回本机剪贴板（见 _write_local_clip）
+        # ⛔⛔ 切换被控端 = 关旧窗 + 开新窗，新窗记账是全新空值，而本机
+        #   剪贴板内容**没变** → dataChanged 不会触发 → 新被控端收不到
+        #   主控端已有的剪贴板（用户报"新的被控端被控制时传不到"）。
+        #   修：首帧到达（真连上）后主动推一次，且只推这一次（force=True
+        #   跳过去重记账，但要防回环——见 _push_initial_clip 里单独处理）。
+        self._clip_initial_pushed = False
         try:
             QApplication.clipboard().dataChanged.connect(self._on_local_clip)
         except Exception:
@@ -2363,6 +2386,54 @@ class RemoteWindow(QMainWindow):
         self.statusBar().showMessage(
             "剪贴板双向同步已开：本机 Ctrl+C → 被控端直接 Ctrl+V" if on
             else "剪贴板同步已关（可用「发剪贴板 / 取剪贴板」手动搬）", 4000)
+
+    def _push_initial_clip(self) -> None:
+        """首帧到达（真连上新被控端）后，主动把本机剪贴板推一次。
+
+        解决"切换被控端后剪贴板传不到新机器"：新窗口记账为空 + 本机
+        剪贴板没变 → dataChanged 不触发。这里在连接建立后补推一次。
+
+        ⛔ 回环防护必须保留：只推**当前剪贴板真实内容**，且推完记进
+        `_clip_last_sent/_clip_last_sent_img`，这样之后本机再复制新内容
+        仍能正常去重推送，不会因为初始这次推送漏记而重复刷。
+        """
+        if self._clip_initial_pushed:
+            return
+        self._clip_initial_pushed = True
+        if not self._clip_sync:
+            return
+        # 延迟一点，确保 /clipboard 端点已就绪（agent 侧 HTTP 已监听）
+        try:
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(600, self._do_initial_clip_push)
+        except Exception:
+            pass
+
+    def _do_initial_clip_push(self) -> None:
+        """真正执行初始推送（图片优先，与 push_clipboard 同口径）。"""
+        if not self._clip_sync:
+            return
+        try:
+            b64, sha = _local_clip_image()
+        except Exception:
+            b64, sha = "", ""
+        if b64:
+            if sha == self._clip_last_sent_img or sha == self._clip_last_got_img:
+                return
+            self._clip_last_sent_img = sha
+            self._clip_last_sent = ""
+            self._push_async({"image_png_b64": b64},
+                             "剪贴板图片已同步到被控端，直接 Ctrl+V 粘贴", "图片")
+            return
+        try:
+            text = QApplication.clipboard().text()
+        except Exception:
+            return
+        if not text or text == self._clip_ignore or text == self._clip_last_sent:
+            return
+        self._clip_last_sent = text
+        self._push_async({"text": text},
+                         f"剪贴板已同步到被控端（{len(text)} 字）", "剪贴板")
 
     def _push_async(self, payload: dict, ok_msg: str, tag: str) -> None:
         """把剪贴板内容排进推送队列（图片绝不能同步发，见 _ClipPusher）。
@@ -2662,6 +2733,28 @@ class RemoteWindow(QMainWindow):
     def _on_rtt(self, ms: float) -> None:
         self._rtt = ms
 
+    def _on_control_count(self, n: int) -> None:
+        """多主控争抢感知：control>1 说明除自己外还有别人在控制这台被控。
+
+        只在数量**变化**时提示一次（每 2 秒轮询，不刷屏）。不阻止操作——
+        多主控同时控制时输入是叠加的（谁发谁生效），但必须让用户知道
+        有另一双"手"也在动这台机器，避免互相拆台还不自知。
+        """
+        prev = int(getattr(self, "_ctrl_seen", 0) or 0)
+        self._ctrl_seen = n
+        if n > 1 and n != prev:
+            self.statusBar().showMessage(
+                f"⚠ 已有 {n} 个主控端正在控制这台被控端（含本机）——"
+                "多人同时操作会互相干扰", 8000)
+            self.statusBar().setStyleSheet(
+                "QStatusBar{color:#e53935;font-weight:600;}")
+        elif n <= 1 and prev > 1:
+            # 其他控制者退出了，恢复正常样式
+            try:
+                self.statusBar().setStyleSheet("")
+            except Exception:
+                pass
+
     def _update_hud(self) -> None:
         v = self.view
         df = v._frames_in - self._hud_f
@@ -2735,6 +2828,13 @@ class RemoteWindow(QMainWindow):
                 _QT.singleShot(400, self.refresh_monitors)
             except Exception:
                 pass
+        # 首帧到 = 真连上了：主动把本机剪贴板推一次给这个新被控端
+        #（切换被控端后，新窗口收不到"没变化"的剪贴板，必须补推一次）
+        try:
+            if not self._clip_initial_pushed:
+                self._push_initial_clip()
+        except Exception:
+            pass
         if self._fitted or w <= 0 or h <= 0 or self.isFullScreen():
             return
         self._fitted = True

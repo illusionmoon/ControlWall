@@ -532,6 +532,7 @@ class AgentWindow(QMainWindow):
         super().__init__()
         self._startup = startup          # True = 开机自启拉起来的（静默托盘）
         self._tray = None
+        self._ctrl_count = 0             # 上次轮询到的控制连接数（自动唤起用）
         self.setWindowTitle("ControlWall 被控端（带宏）")
         self.setWindowIcon(_app_icon())
         # ⛔ 2026-10-29：原单列堆叠（服务+状态+连接+宏+提示）在 1080p 下
@@ -1086,6 +1087,19 @@ class AgentWindow(QMainWindow):
             return
         self.lb_state.setText(f"运行中（端口 {A.ARGS.port}）" if _SRV is not None
                               else "已停止")
+        # ⛔ 最小化后多个被控端面板都堆在任务栏，标题全一样分不清谁是谁。
+        #   把「设备名@IP」写进标题（最小化时任务栏一眼可辨），正常显示也无害。
+        try:
+            who = str(st.get("name") or "").strip()
+            ip = A._lan_ip() if (_SRV is not None) else ""
+            who = f"{who}@{ip}" if (who and ip) else (who or ip)
+            title = "ControlWall 被控端（带宏）"
+            self.setWindowTitle(f"{title} — {who}" if who else title)
+            if self._tray is not None:
+                self._tray.setToolTip(f"ControlWall 被控端（{who}）" if who
+                                      else "ControlWall 被控端")
+        except Exception:
+            pass
         sw, sh = st.get("screen", [0, 0])
         ms = st.get("monitors") or []
         if len(ms) > 1:
@@ -1157,6 +1171,47 @@ class AgentWindow(QMainWindow):
             if getattr(self, "_was_rec", False) and \
                     not (A.MACRO.recording if A.MACRO else False):
                 self._restore_after_rec()
+        except Exception:
+            pass
+        # 有主控端开始控制本机 → 自动把最小化的面板还原弹出
+        #（用户报：被控端最小化后，主控端双击格子，被控端窗口不自动弹出，
+        #   被控端使用者根本不知道有人在控制）。检测 control 数从 0 → >0。
+        try:
+            self._auto_restore_on_control(st)
+        except Exception:
+            pass
+
+    def _auto_restore_on_control(self, st: dict) -> None:
+        """有主控端开始「控制」本机时，把最小化的面板还原到前台。
+
+        判据：peers 里的 control 连接数从 0 变成 >0（观看不算，只看控制）。
+        ⛔ 只在「确实被最小化/隐藏」时才还原，否则每次轮询都抢前台、
+        打断用户正在做的事。还原一次后记下当前 control 数，避免同一路
+        控制反复触发（等它断开归零后，下一次控制还能再次唤起）。
+        """
+        try:
+            peers = st.get("peers") or {}
+            n_ctrl = int(peers.get("control", 0) or 0)
+        except Exception:
+            return
+        prev = int(getattr(self, "_ctrl_count", 0) or 0)
+        self._ctrl_count = n_ctrl
+        if n_ctrl <= prev:
+            return                       # 没有新增控制者（或已处理过）
+        # 面板不可见（最小化/收回托盘）才需要还原；正常显示时别抢前台
+        try:
+            if self.isMinimized() or not self.isVisible():
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+                self.statusBar().showMessage(
+                    f"有主控端正在控制本机（{n_ctrl} 路）—— 已自动弹出面板", 6000)
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        "ControlWall 被控端",
+                        f"有主控端开始控制本机（{n_ctrl} 路）。\n"
+                        "要中断：在「连接」列表里踢掉它。",
+                        QSystemTrayIcon.Warning, 8000)
         except Exception:
             pass
 

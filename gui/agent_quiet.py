@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (QComboBox, QGroupBox, QHBoxLayout, QLabel,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 import agent.agent as A
+from agent import autostart as AUTOSTART
 
 # 复用普通版的配置读写（同一个 ini 文件，两版切换不丢配置）。
 # 只取 load_cfg：静默版不提供配置界面（配服务参数会暴露远控存在），
@@ -103,9 +104,11 @@ class QuietWindow(QMainWindow):
         #   这就是"不知道是否退出"的底层原因之一。
         self._SRV = None
         self._running = False
+        self._ctrl_count = 0             # 上次轮询到的控制连接数（被控提示用）
 
         self._start_agent()
         self._build_tray()
+        self.refresh_autostart()      # 回填托盘「开机自启动」复选状态
         self.refresh()
         self._check_fw_once()      # 没放行就气泡提醒（2026-10-25 防火墙事故）
 
@@ -170,6 +173,11 @@ class QuietWindow(QMainWindow):
             act = menu.addAction("打开")
             act.triggered.connect(self._show)
             menu.addSeparator()
+            # 开机自启（静默版独立值名 ControlWallHostQuiet，不与普通版互盖）
+            self.act_tray_auto = menu.addAction("开机自启动")
+            self.act_tray_auto.setCheckable(True)
+            self.act_tray_auto.triggered.connect(self._on_tray_autostart)
+            menu.addSeparator()
             # ⛔ 2026-10-25 事故专用入口：新机器首次运行的安全弹窗被点掉 →
             #    入站全丢，agent 活着但主控端永远「连接中」。静默版没有
             #    面板按钮，托盘菜单是它唯一的人工修复入口。
@@ -187,6 +195,37 @@ class QuietWindow(QMainWindow):
             self._tray = tray
         except Exception:
             self._tray = None
+
+    # ------------------------------------------------------------ 开机自启
+    def _on_tray_autostart(self, on: bool) -> None:
+        """托盘「开机自启动」：写/删注册表 Run（静默版独立值名）。"""
+        try:
+            ok, msg = AUTOSTART.enable("quiet") if on else AUTOSTART.disable("quiet")
+        except Exception as e:
+            ok, msg = False, str(e)
+        self.refresh_autostart()
+        if self._tray is not None:
+            try:
+                self._tray.showMessage(
+                    "按键序列工具",
+                    ("已开启开机自启（下次登录自动运行）" if on
+                     else "已关闭开机自启") if ok else f"设置失败：{msg}",
+                    QSystemTrayIcon.Information if ok else QSystemTrayIcon.Warning,
+                    4000)
+            except Exception:
+                pass
+
+    def refresh_autostart(self) -> None:
+        """回填托盘复选状态（以注册表为准，用户可能在系统设置里改过）。"""
+        try:
+            on, _detail = AUTOSTART.is_enabled("quiet")
+        except Exception:
+            on = False
+        act = getattr(self, "act_tray_auto", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(on)
+            act.blockSignals(False)
 
     # ------------------------------------------------------------ 防火墙自愈
     def _fw_port(self) -> int:
@@ -451,6 +490,31 @@ class QuietWindow(QMainWindow):
         self.lb_state.setAlignment(Qt.AlignCenter)
         return self.lb_state
 
+    def _auto_notify_on_control(self) -> None:
+        """有主控端开始「控制」本机时，托盘气泡提醒（不抢前台）。
+
+        静默版面板是宏面板，不该因别人连一下就蹦出来打断本机使用；
+        但「有人在控制我」必须让本机使用者知道（这是最基本的安全感知）。
+        判据：control 连接数从 0 → >0。
+        """
+        try:
+            snap = A.peers_snapshot() if self._running else {}
+            n_ctrl = int((snap or {}).get("control", 0) or 0)
+        except Exception:
+            return
+        prev = int(getattr(self, "_ctrl_count", 0) or 0)
+        self._ctrl_count = n_ctrl
+        if n_ctrl <= prev:
+            return
+        if self._tray is not None:
+            try:
+                self._tray.showMessage(
+                    "按键序列工具",
+                    f"有主控端开始控制本机（{n_ctrl} 路）。",
+                    QSystemTrayIcon.Warning, 8000)
+            except Exception:
+                pass
+
     def _update_state_line(self) -> None:
         try:
             if self._running and self._SRV is not None:
@@ -460,11 +524,24 @@ class QuietWindow(QMainWindow):
             self.lb_state.setText(txt)
             self.lb_state.setStyleSheet(f"color:{color}; font-size:11px")
             # 标题也带一份：不看正文也能确认状态（任务栏/Alt+Tab 里最常看的就是标题）
+            # ⛔ 最小化后多个被控端都堆在任务栏，标题全一样（"按键序列工具"）
+            #   分不清谁是谁。这里把「设备名@IP」写进标题，最小化也能一眼辨认。
             base = "按键序列工具"
-            self.setWindowTitle(f"{base} —— 运行中" if self._running else base)
+            try:
+                who = A.device_name() if self._running else ""
+                ip = A._lan_ip() if self._running else ""
+                who = f"{who}@{ip}" if (who and ip) else (who or ip)
+            except Exception:
+                who = ""
+            state = "运行中" if self._running else "未运行"
+            self.setWindowTitle(f"{base} — {who} — {state}" if who
+                                else f"{base} —— {state}")
             if self._tray is not None:
-                self._tray.setToolTip("按键序列工具（运行中）" if self._running
-                                      else "按键序列工具（未运行）")
+                tip = "按键序列工具"
+                if who:
+                    tip += f"（{who}）"
+                tip += "（运行中）" if self._running else "（未运行）"
+                self._tray.setToolTip(tip)
         except Exception:
             pass
 
@@ -481,6 +558,13 @@ class QuietWindow(QMainWindow):
         except Exception:
             pass
         self._update_state_line()
+        # 有主控端开始控制本机 → 自动把最小化的面板还原弹出
+        #（静默版只弹托盘气泡，不抢前台——静默版面板是宏面板，不该因
+        #  别人连一下就蹦出来打断本机使用；但至少要让人知道被控制了）
+        try:
+            self._auto_notify_on_control()
+        except Exception:
+            pass
         cur = self.lst.currentRow()
         self.lst.clear()
         try:
@@ -718,10 +802,28 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
     app = QApplication(sys.argv)
     app.setApplicationName("按键序列工具")
+    startup = "--startup" in sys.argv[1:]   # 开机自启拉起来的：静默托盘
+    # exe 被挪过位置就把注册表里的老路径修回（静默版独立值名）
+    if startup:
+        try:
+            AUTOSTART.ensure_current_path("quiet")
+        except Exception:
+            pass
     # 关窗只是隐藏，必须靠托盘退出 —— 与普通版自启模式同一口径
     app.setQuitOnLastWindowClosed(False)
     win = QuietWindow()
-    win.show()
+    # 自启且托盘可用 → 静默（不弹窗）；否则必须有窗口（托盘不可用时
+    # 进程在后台没法管，与普通版同一处理）
+    if (not startup) or win._tray is None:
+        win.show()
+    else:
+        try:
+            win._tray.showMessage(
+                "按键序列工具", "已随开机自动运行（服务已启动）\n"
+                "双击托盘图标打开面板，右键可退出",
+                QSystemTrayIcon.Information, 4000)
+        except Exception:
+            pass
     return app.exec()
 
 

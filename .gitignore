@@ -41,3 +41,8 @@ tools/_*.bak
 .vscode/
 .idea/
 *.sublime-workspace
+
+# 工作记忆与临时构建标记（含机器信息，不进版本库）
+.workbuddy/
+b_done.flag
+*.flag
