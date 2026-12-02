@@ -67,6 +67,11 @@ def _installer_path() -> str:
     if getattr(sys, "frozen", False):
         base = os.path.dirname(sys.executable)
         cands += [os.path.join(base, "driver", "install-interception.exe")]
+        # onefile 模式：driver/ 也被 spec 打进 exe 内部，解压到 sys._MEIPASS，
+        # 单独拷 exe（不带外部 driver/）时从这里兜底。
+        _meipass = getattr(sys, "_MEIPASS", "")
+        if _meipass:
+            cands += [os.path.join(_meipass, "driver", "install-interception.exe")]
     here = os.path.dirname(os.path.abspath(__file__))
     cands += [os.path.join(here, "driver", "install-interception.exe"),
               # 本文件在 agent/ 下，而 driver/ 在仓库根 —— 开发期运行要向上找一层

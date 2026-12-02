@@ -22,16 +22,6 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QObject, Qt, Signal
 
 
-def _is_neutral_pad(op: dict) -> bool:
-    """整包手柄状态是不是“全松开”：是的话等于松开指令，丢了远端角色会一直跑。"""
-    if op.get("buttons"):
-        return False
-    for k in ("lt", "rt", "lx", "ly", "rx", "ry"):
-        if float(op.get(k, 0.0) or 0.0) != 0.0:
-            return False
-    return True
-
-
 # 按住键/钮时的续命间隔（秒）。
 # ⛔ 必须远小于被控端的 SILENCE=6.0（agent/agent.py）：被控端 6 秒完全收不到
 #    指令就认为控制端崩溃了，会把所有按住的键/钮松开（防卡键的正确设计）。
@@ -107,8 +97,14 @@ class InputSender(QObject):
         # “松开类”指令一旦被队列丢弃，远端就会永久卡住键/钮 —— 关键指令不可丢。
         # 按键的 down 也算：队列满时丢一个 down，用户看到的就是“敲了没反应”，
         # 而且 down 丢了、up 还在，远端会漏一次按键。
-        critical = kind in ("up", "release_all", "pad_reset", "key") or \
-            (kind == "pad" and _is_neutral_pad(op))
+        # ⛔ pad（手柄状态包）刻意**不进** critical：它是高频、可丢弃的
+        #   （丢了下一包 8ms 内就到，被控端另有 6s 失声回中看门狗兜底）。
+        #   2026-12-02 现场：手柄广播时 _on_pad_state 在 UI 线程 dispatch，
+        #   若把中性 pad 也当 critical 走 put(timeout=0.3)，被控端一旦连不上
+        #   （双实例抢端口/防火墙）队列很快满，UI 线程每次 dispatch 都在
+        #   put(timeout) 上阻塞 → 整个主控端「点开手柄广播就卡死」。
+        #   手柄状态丢了无所谓，下一包马上续上 —— 绝不能为它堵死 UI 线程。
+        critical = kind in ("up", "release_all", "pad_reset", "key")
         if self._token and "token" not in op:
             op = dict(op)
             op["token"] = self._token

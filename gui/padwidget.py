@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
+from PySide6.QtCore import Qt, QPointF, QRectF, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QGridLayout, QHBoxLayout, QLabel,
                                QPushButton, QSizePolicy, QVBoxLayout, QWidget)
@@ -82,6 +82,41 @@ class StickWidget(QWidget):
         self.update()
 
 
+class _StatusProbe(QThread):
+    """后台探测被控端虚拟手柄可用性，结果经 result(str) 回主线程。
+
+    ⛔ 不能覆盖 QThread 自带的 finished() 信号（框架靠它做线程回收），
+    结果另起一个 result 信号，finished 仍保留无参原语义。
+    """
+
+    result = Signal(str)
+
+    def __init__(self, base_url: str, token: str, parent=None) -> None:
+        super().__init__(parent)
+        self._base_url = base_url
+        self._token = token
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            import json
+            import urllib.request
+            u = self._base_url if "://" in self._base_url \
+                else "http://" + self._base_url
+            req = urllib.request.Request(u.rstrip("/") + "/status")
+            if self._token:
+                req.add_header("X-Token", self._token)
+            d = json.loads(urllib.request.urlopen(req, timeout=2).read().decode())
+            pad = d.get("pad", {})
+            if pad.get("available"):
+                hz = pad.get("hz")
+                s = f"已就绪（虚拟手柄 {hz}Hz）" if hz else "已就绪"
+            else:
+                s = "不可用：" + str(pad.get("reason") or "未启用")
+        except Exception as e:
+            s = f"连不上被控端：{e}"
+        self.result.emit(s)
+
+
 class PadWindow(QDialog):
     """虚拟手柄窗口（非模态，可一直开着边看画面边操作）。"""
 
@@ -91,6 +126,8 @@ class PadWindow(QDialog):
         self.setWindowTitle(f"虚拟手柄 — {title or base_url}")
         self.setWindowFlags(self.windowFlags() | Qt.Tool)
         self.sender = InputSender(base_url, token)
+        self._base_url = base_url
+        self._token = token
         self._active = False
 
         root = QVBoxLayout(self)
@@ -130,7 +167,31 @@ class PadWindow(QDialog):
         self._keep.setInterval(2000)
         self._keep.timeout.connect(self._keepalive)
         self._keep.start()
+
+        # 状态检测：每 2s 轮询一次被控端 /status 的 pad.available，
+        # 把「检测中…」换成真实结果（已就绪 / 不可用+原因 / 连不上）。
+        self._probe = QTimer(self)
+        self._probe.setInterval(2000)
+        self._probe.timeout.connect(self._probe_status)
+        self._probe.start()
+        self._probe_status()   # 立即先查一次，别干等 2s
+
         self.resize(300, 330)
+
+    def _probe_status(self) -> None:
+        """异步查被控端虚拟手柄是否可用，避免阻塞 UI 线程。"""
+        # 每个 PadWindow 只挂一个在飞的探测线程，避免连点堆积。
+        if getattr(self, "_probing", False):
+            return
+        self._probing = True
+        t = _StatusProbe(self._base_url, self._token, self)
+        t.result.connect(self._on_probe_done)
+        t.finished.connect(t.deleteLater)
+        t.start()
+
+    def _on_probe_done(self, text: str) -> None:
+        self._probing = False
+        self.status.setText(text)
 
     # ---- 指令 ----
     def _btn(self, key: str, down: bool) -> None:

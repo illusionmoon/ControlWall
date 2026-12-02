@@ -7,6 +7,15 @@ block_cipher = None
 
 datas = []
 binaries = []
+# 驱动安装器随包分发（与 ControlWallHostQuiet.spec 同源）：让使用者不必自己
+# 去 GitHub 找、也不必会开管理员命令行。⚠ 少了这段，Host 的「安装内核组件」
+# 在打包后必然找不到安装器 —— 之前只有 Quiet spec 有、Host spec 漏了。
+import os as _os
+_driver_dir = _os.path.join(_os.path.abspath('.'), 'driver')
+if _os.path.isdir(_driver_dir):
+    for _f in _os.listdir(_driver_dir):
+        datas.append((_driver_dir, 'driver'))
+
 hiddenimports = [
     'pynput.keyboard._win32', 'pynput.mouse._win32',
     'vgamepad.win.vigem_client', 'vgamepad.win.virtual_gamepad',

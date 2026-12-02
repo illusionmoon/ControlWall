@@ -27,7 +27,8 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
-                               QPushButton, QRadioButton, QVBoxLayout)
+                               QListWidget, QListWidgetItem, QPushButton,
+                               QRadioButton, QVBoxLayout)
 
 from .input import InputSender
 
@@ -171,6 +172,9 @@ class GamepadPoller(QThread):
 class PadBroadcaster(QObject):
     """把一包手柄状态同时发给若干台被控机（每台一条 keep-alive 连接）。"""
 
+    error = Signal(str)     # "http://ip:port → 失败原因"（2026-12-02：以前完全静默，
+                            # 403/连不上用户什么都看不到，排查手柄失效全靠猜）
+
     def __init__(self, token: str = "", parent=None) -> None:
         super().__init__(parent)
         self.token = token or ""
@@ -183,6 +187,10 @@ class PadBroadcaster(QObject):
         s = self._senders.get(base)
         if s is None:
             s = InputSender(base, self.token)
+            # ⛔ InputSender.error 必须接到有人听的地方：手柄路径以前没人连这个
+            #    信号，被控端 403（口令不对）或连不上时主控端毫无表现，
+            #    表面就是"键鼠好好的、手柄就是没反应"。
+            s.error.connect(lambda msg, b=base: self.error.emit(f"{b} → {msg}"))
             self._senders[base] = s
         return s
 
@@ -240,6 +248,7 @@ class GamepadPanel(QDialog):
         self._running = False
         self.poller: Optional[GamepadPoller] = None
         self.bcast = PadBroadcaster(token, self)
+        self.bcast.error.connect(self._on_send_error)
         self._last_state: Optional[dict] = None
 
         v = QVBoxLayout(self)
@@ -255,12 +264,20 @@ class GamepadPanel(QDialog):
         row.addStretch(1)
         v.addLayout(row)
 
-        self.rb_all = QRadioButton("广播到全部被控机（一台手柄同时开所有机器）")
+        self.rb_all = QRadioButton("广播到勾选的被控机")
         self.rb_focus = QRadioButton("只控制当前焦点机")
         self.rb_all.setChecked(True)
         self.rb_all.toggled.connect(self._retarget)
         v.addWidget(self.rb_all)
         v.addWidget(self.rb_focus)
+
+        # 2026-12-03：逐台勾选。没勾的机器既不发指令，也不弹"发不出去"提示。
+        # 以前全播模式无脑发给列表里每一台，没开被控端的 IP 也会刷错误提示。
+        v.addWidget(QLabel("手柄目标（勾选才发送）："))
+        self.lw_targets = QListWidget()
+        self.lw_targets.setMaximumHeight(120)
+        self.lw_targets.itemChanged.connect(self._retarget)
+        v.addWidget(self.lw_targets)
 
         self.b_toggle = QPushButton("▶ 启用手柄控制")
         self.b_toggle.clicked.connect(self.toggle)
@@ -271,23 +288,54 @@ class GamepadPanel(QDialog):
         self.lb_state.setWordWrap(True)
         v.addWidget(self.lb_state, 1)
 
+        # ⛔ 发送失败必须有地方看得见：以前 403/连不上全静默，
+        #    "键鼠好好的、手柄就是没反应" 根本无从查起。
+        self.lb_err = QLabel("")
+        self.lb_err.setStyleSheet("color:#c0392b; font-family:Consolas,monospace; font-size:11px")
+        self.lb_err.setWordWrap(True)
+        self.lb_err.hide()
+        v.addWidget(self.lb_err)
+
         tip = QLabel("手柄插在主控机上；被控机上不需要插任何东西。\n"
                      "停止/关窗/手柄脱落都会自动给全部被控机发回中，不会卡摇杆。")
         tip.setStyleSheet("color:#6b7f99; font-size:11px")
         tip.setWordWrap(True)
         v.addWidget(tip)
 
+        self._refresh_targets()
         self._scan()
 
     # ------------------------------------------------------------ 目标
+    def _refresh_targets(self) -> None:
+        """重建勾选列表；已勾过的地址保持勾选，新机器默认勾上。"""
+        checked = {str(self.lw_targets.item(i).data(Qt.ItemDataRole.UserRole))
+                   for i in range(self.lw_targets.count())
+                   if self.lw_targets.item(i).checkState() == Qt.CheckState.Checked}
+        self.lw_targets.blockSignals(True)
+        self.lw_targets.clear()
+        for h in self._hosts_provider() or []:
+            url = str(h.get("url", "") or "").strip()
+            if not url:
+                continue
+            name = str(h.get("name", "") or "").strip()
+            ip = str(h.get("ip", "") or "").strip()
+            label = f"{name}  {ip}" if ip else name or url
+            item = QListWidgetItem(label)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if url in checked or not checked
+                               else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, url)
+            item.setToolTip(url)
+            self.lw_targets.addItem(item)
+        self.lw_targets.blockSignals(False)
+
     def _current_bases(self) -> list:
-        hosts = self._hosts_provider() or []
-        bases = [str(h.get("url", "")).strip() for h in hosts
-                 if str(h.get("url", "")).strip()]
         if self.rb_focus.isChecked():
             f = self._focus_provider()
             return [f] if f else []
-        return bases
+        return [str(self.lw_targets.item(i).data(Qt.ItemDataRole.UserRole))
+                for i in range(self.lw_targets.count())
+                if self.lw_targets.item(i).checkState() == Qt.CheckState.Checked]
 
     def _retarget(self) -> None:
         if not self._running:
@@ -318,6 +366,10 @@ class GamepadPanel(QDialog):
     def toggle(self) -> None:
         self.stop() if self._running else self.start()
 
+    def _on_send_error(self, msg: str) -> None:
+        self.lb_err.setText("⛔ 发送失败：" + msg)
+        self.lb_err.show()
+
     def start(self) -> None:
         if self._running:
             return
@@ -325,6 +377,7 @@ class GamepadPanel(QDialog):
         if not self._bases:
             self.lb_state.setText("没有可用目标：先添加被控机，或先双击进入焦点机。")
             return
+        self.lb_err.hide()          # 新一轮启用，旧错误清掉
         self.poller = GamepadPoller(self.cb_index.currentIndex(), 120, self)
         if not self.poller.xinput().available:
             self.lb_state.setText("XInput 不可用，无法读取手柄。")
@@ -335,7 +388,10 @@ class GamepadPanel(QDialog):
         self.poller.start()
         self._running = True
         self.b_toggle.setText("■ 停止手柄控制")
-        self.lb_state.setText(f"已启用 → {len(self._bases)} 台目标，等待手柄输入…")
+        # ⛔ 把实际目标列出来：排查"手柄没反应"时第一件事就是确认发到了哪台。
+        #    焦点模式下目标选错/没选中，这里一眼就能看出来。
+        self.lb_state.setText(f"已启用 → {len(self._bases)} 台目标，等待手柄输入…\n"
+                              + "\n".join(self._bases))
 
     def stop(self) -> None:
         if self.poller is not None:

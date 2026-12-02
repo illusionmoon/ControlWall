@@ -1589,11 +1589,20 @@ class RemoteWindow(QMainWindow):
 
     def open_pad(self) -> None:
         """虚拟手柄：被控机会多出一块 Xbox360 手柄。"""
+        # ⛔ 复用已开的窗口：每点一次菜单就叠一个新窗口，用户点 4 次叠 4 个。
+        win = getattr(self, "_pad_win", None)
+        if win is not None and win.isVisible():
+            win.raise_()
+            win.activateWindow()
+            return
         try:
             from .padwidget import PadWindow
             win = PadWindow(self._base(), str(self.cam.get("name", "")), self,
                             str(self.cam.get("token", "") or ""))
             win.setAttribute(Qt.WA_DeleteOnClose)
+            # WA_DeleteOnClose 关窗后对象销毁，_pad_win 会变悬空引用；
+            # 用 destroyed 信号清掉，避免下次误判 isVisible 抛异常。
+            win.destroyed.connect(lambda: setattr(self, "_pad_win", None))
             self._pad_win = win
             win.show()
             win.raise_()

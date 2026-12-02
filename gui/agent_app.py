@@ -16,6 +16,21 @@ import sys
 import threading
 import time
 
+# ⛔ 单实例守卫必须放在**所有重依赖 import 之前**（2026-12-02 事故：
+#    import agent.agent 拖入 dxcam/cv2/numpy/comtypes 首次初始化要 5~15s，
+#    用户双击后没反应又双击一次 → 两个进程都卡在 import 阶段 → 一个变两个。
+#    互斥量只在 import 完成后的 main() 里才抢，晚了，拦不住竞态。）
+# ⛔⛔ 但必须用 `if __name__ == "__main__"` 包住：本文件既是 Host 的入口
+#    脚本（__name__=="__main__"），又被 agent_quiet.py 顶层 `from gui.agent_app
+#    import build_argv/load_cfg/save_cfg` 当普通模块 import（__name__=="gui.agent_app"）。
+#    若无条件抢互斥量，agent_quiet 入口先抢到 → 再 import 本模块时本模块
+#    再抢一次 → 误判"已有实例"→ sys.exit(0)，把 agent_quiet 自己杀掉
+#    （2026-12-02 "HostQuiet 单独冷启动必退" 真凶）。
+from gui.single_instance import acquire_or_exit as _acquire_or_exit
+
+if __name__ == "__main__" and not _acquire_or_exit("ControlWall 被控端"):
+    sys.exit(0)
+
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
@@ -319,6 +334,25 @@ def stop_agent_proc() -> None:
         A.stop_agent()           # 让采集/看门狗线程退出 + 回收虚拟手柄
     except Exception:
         pass
+
+
+def restart_agent_proc(cfg: dict) -> None:
+    """热重启后台（不动 HTTP server），主控端连接不断。
+
+    纯远程场景下点「重启服务」绝不能把主控墙到本机的 TCP 连接打断，
+    否则人不在机器前就再也连不回来。所以这里走 A.restart_agent()：
+    只停/起采集+手柄，HTTP server 对象与监听 socket 原样保留。
+
+    ⛔ 端口例外：端口变了没法在已绑定 socket 上原地换，必须回退到全量
+    重启（stop+start）。on_restart 会在调这里前先判断，若端口未变才走热重启。
+    """
+    global _SRV
+    argv = build_argv(cfg)
+    try:
+        A.restart_agent(argv)     # 热重启：采集/手柄用新配置，HTTP 不动
+    except Exception:
+        # 热重启失败（理论上不该发生）：回退到全量重启兜底
+        start_agent_proc(cfg)
 
 
 class MacroEditorDialog(QDialog):
@@ -783,6 +817,12 @@ class AgentWindow(QMainWindow):
         b_stop.clicked.connect(self.on_stop)
         b_start = QPushButton("启动服务")
         b_start.clicked.connect(self.on_start)
+        b_restart = QPushButton("重启服务")
+        b_restart.setToolTip(
+            "一步完成「保存配置 + 停止服务 + 启动服务」。\n"
+            "改端口/帧率/画质/虚拟手柄等设置后点它，立刻用新配置重启 agent，\n"
+            "不会退出面板、不会断开你自己的远程连接（进程本身一直在跑）。")
+        b_restart.clicked.connect(self.on_restart)
         b_fw = QPushButton("放行防火墙…")
         b_fw.setToolTip("管理员放行 TCP27610（画面/控制）+ UDP27611（被发现）；"
                         "不放行的话主控端扫得到/连不上。")
@@ -791,6 +831,7 @@ class AgentWindow(QMainWindow):
         row.addWidget(b_apply)
         row.addWidget(b_stop)
         row.addWidget(b_start)
+        row.addWidget(b_restart)
         row.addWidget(b_fw)
         f.addRow("端口：", self.ed_port)
         f.addRow("空闲/活跃帧率：", self.ed_fps)
@@ -836,26 +877,34 @@ class AgentWindow(QMainWindow):
         except Exception as e:
             self.statusBar().showMessage(f"热键生效失败：{e}", 5000)
 
+    def _collect_cfg(self) -> dict:
+        """从界面控件读当前值，组装成完整配置 dict（单一来源）。
+
+        ⛔ 同源铁律：所有「读界面→配置」都必须走这里，别在 on_apply/on_restart
+        里再各抄一份字段清单 —— 加字段只改这一处。
+        """
+        return {
+            "port": int(self.ed_port.text() or 27610),
+            "fps": int(self.ed_fps.text() or 8),
+            "active_fps": int(self.ed_afps.text() or 30),
+            "scale": float(self.ed_scale.text() or 0.6),
+            "quality": int(self.ed_qual.text() or 60),
+            "no_pad": not self.cb_pad.isChecked(),
+            "token": self.ed_token.text().strip(),
+            # 热键由 QKeySequenceEdit 即时维护（on_hotkey_changed），这里只取现值
+            "macro_hotkey": self._current_hotkey_cfg(),
+            "no_discovery": not self.cb_disc.isChecked(),
+            # ⛔ 以前这里把 name 落下了：改名永远不会被保存/生效
+            "name": self.ed_name.text().strip(),
+            # 安全三件套：改动要重启服务才生效（它们进的是 argv，不是运行时状态）
+            "allow_exec": self.cb_exec.isChecked(),
+            "no_audit": not self.cb_audit.isChecked(),
+            "allow_ips": self.ed_ips.text().strip(),
+        }
+
     def on_apply(self) -> None:
         try:
-            self.cfg = {
-                "port": int(self.ed_port.text() or 27610),
-                "fps": int(self.ed_fps.text() or 8),
-                "active_fps": int(self.ed_afps.text() or 30),
-                "scale": float(self.ed_scale.text() or 0.6),
-                "quality": int(self.ed_qual.text() or 60),
-                "no_pad": not self.cb_pad.isChecked(),
-                "token": self.ed_token.text().strip(),
-                # 热键由 QKeySequenceEdit 即时维护（on_hotkey_changed），这里只取现值
-                "macro_hotkey": self._current_hotkey_cfg(),
-                "no_discovery": not self.cb_disc.isChecked(),
-                # ⛔ 以前这里把 name 落下了：改名永远不会被保存/生效
-                "name": self.ed_name.text().strip(),
-                # 安全三件套：改动要重启服务才生效（它们进的是 argv，不是运行时状态）
-                "allow_exec": self.cb_exec.isChecked(),
-                "no_audit": not self.cb_audit.isChecked(),
-                "allow_ips": self.ed_ips.text().strip(),
-            }
+            self.cfg = self._collect_cfg()
         except ValueError:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "配置", "端口/帧率/缩放必须是数字")
@@ -881,6 +930,41 @@ class AgentWindow(QMainWindow):
     def on_start(self) -> None:
         threading.Thread(target=start_agent_proc, args=(self.cfg,), daemon=True).start()
         self.refresh_status()
+
+    def on_restart(self) -> None:
+        """一步重启服务：先按界面现值保存配置，再重启 agent。
+
+        与手动「保存配置→停止服务→启动服务」等价，但做了两件关键改进：
+        - 把「读界面→写 self.cfg→save_cfg」收敛到 _collect_cfg()（同源铁律）。
+        - **端口没变时走热重启**（A.restart_agent，不关 HTTP server），
+          主控端正在进行的连接**不断**——纯远程场景不会再出现「点重启就
+          连不上、只能到机器前手动恢复」的窘境。
+        - 端口变了才回退到全量重启（必须重新 bind 端口，连接会断一次），
+          这种情形弹窗明确告知。
+        """
+        from PySide6.QtWidgets import QMessageBox
+        # 1) 收集并保存当前界面配置（含 no_pad / 端口 / 画质等）
+        try:
+            new_cfg = self._collect_cfg()
+        except ValueError:
+            QMessageBox.warning(self, "配置", "端口/帧率/缩放必须是数字")
+            return
+        # 2) 端口是否变化：变了必须全量重启（重新 bind），连接会断一次
+        port_changed = (new_cfg["port"] != self.cfg.get("port"))
+        self.cfg = new_cfg
+        save_cfg(self.cfg)
+        # 3) 重启
+        if port_changed:
+            QMessageBox.information(
+                self, "重启服务",
+                "端口已改动，需要全量重启（会短暂断开主控端连接，约 1~2 秒后自动恢复）。\n"
+                "其余设置（虚拟手柄/画质/帧率等）走热重启，不影响连接。")
+            threading.Thread(target=start_agent_proc, args=(self.cfg,), daemon=True).start()
+        else:
+            threading.Thread(target=restart_agent_proc, args=(self.cfg,), daemon=True).start()
+        self.refresh_status()
+        self.statusBar().showMessage(
+            "服务已用新配置重启（端口未变，主控端连接保持不断）。", 8000)
 
     def on_firewall(self) -> None:
         """提权放行入站端口：TCP 端口（画面+控制）、UDP 27611（被发现）。
@@ -1610,13 +1694,9 @@ class AgentWindow(QMainWindow):
 
 
 def main() -> int:
-    # ⛔ 单实例守卫必须最先做：多开的实例抢不到端口=纯僵尸，还占着 exe 文件
-    #    让远程更新换不掉（2026-10-22 实测一台机器挂了 3 个 HostQuiet）。
-    # ⛔ 必须绝对导入：本文件是 PyInstaller 顶层入口脚本，相对导入会
-    #    "attempted relative import with no known parent package"（实测）。
-    from gui.single_instance import acquire_or_exit
-    if not acquire_or_exit("ControlWall 被控端"):
-        return 0
+    # ⛔ 单实例守卫已提前到模块顶层（import agent.agent 之前），
+    #    这里不再重复抢互斥量 —— 否则第二次 CreateMutexW 会误判为
+    #    "已有实例"而把自己退出。见文件顶部注释（2026-12-02 事故）。
     from PySide6.QtWidgets import QApplication
     startup = "--startup" in sys.argv[1:]      # 开机自启拉起来的：静默托盘
     app = QApplication(sys.argv)

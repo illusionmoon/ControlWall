@@ -30,11 +30,24 @@ import os
 import sys
 import threading
 
+# ⛔ 单实例守卫必须放在**所有重依赖 import 之前**（2026-12-02 事故：
+#    import agent.agent 拖入 dxcam/cv2/numpy/comtypes 首次初始化要 5~15s，
+#    用户双击后没反应又双击一次 → 两个进程都卡在 import 阶段 → 一个变两个。
+#    互斥量只在 import 完成后的 main() 里才抢，晚了，拦不住竞态。
+#    这里提前到顶层：进程一启动就抢，慢 import 之前就把门关死。）
+# ⛔ 用 `if __name__ == "__main__"` 包住：作为入口脚本时才抢。静默版
+#    通常不被别人 import，但保持与 agent_app.py 同口径，避免将来被
+#    当模块 import 时误杀（见 agent_app.py 顶层注释 2026-12-02）。
+from gui.single_instance import acquire_or_exit as _acquire_or_exit
+
+if __name__ == "__main__" and not _acquire_or_exit("ControlWall 被控端（静默）"):
+    sys.exit(0)
+
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import (QComboBox, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QRadioButton,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QMainWindow,
+                               QMenu, QMessageBox, QPushButton, QRadioButton,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 import agent.agent as A
@@ -227,6 +240,31 @@ class QuietWindow(QMainWindow):
             act.setChecked(on)
             act.blockSignals(False)
 
+    # ------------------------------------------------------------ 虚拟手柄
+    def _on_pad_toggle(self, on: bool) -> None:
+        """面板「启用虚拟手柄」勾选：写 ini 的 no_pad（与普通版同一份配置）。
+
+        ⚠️ no_pad 是 agent 启动参数（--no-pad 在 start 时 parse），
+        改完只落盘、当前进程不生效 —— 必须重启进程才接入虚拟手柄。
+        这里把这一层说清，绝不让人以为"勾上就立刻能用了"。
+        """
+        try:
+            self.cfg["no_pad"] = not on
+            save_cfg(self.cfg)
+        except Exception as e:
+            self.statusBar().showMessage(f"设置失败：{e}", 6000)
+            # 保存失败就把勾选状态回滚回 ini 原值
+            try:
+                self.cb_pad.blockSignals(True)
+                self.cb_pad.setChecked(not bool(self.cfg.get("no_pad", True)))
+                self.cb_pad.blockSignals(False)
+            except Exception:
+                pass
+            return
+        self.statusBar().showMessage(
+            "已启用虚拟手柄，重启本程序后生效（需装好 ViGEmBus 驱动）"
+            if on else "已停用虚拟手柄，重启本程序后生效", 6000)
+
     # ------------------------------------------------------------ 防火墙自愈
     def _fw_port(self) -> int:
         try:
@@ -338,6 +376,16 @@ class QuietWindow(QMainWindow):
         src.addWidget(self.rb_local)
         src.addWidget(self.rb_remote)
         src.addStretch(1)
+        # 虚拟手柄开关：与「录本机键鼠/录外部指令」同一行，放最右侧。
+        # ⚠ 改的是启动参数（--no-pad 启动时 parse），勾选只落盘、重启生效。
+        self.cb_pad = QCheckBox("启用虚拟手柄")
+        self.cb_pad.setToolTip(
+            "让本机多出一块 Xbox360 虚拟手柄，接收主控端发来的手柄操作\n"
+            "（玩 Steam 等支持手柄的游戏用）。需装好 ViGEmBus 驱动。\n"
+            "勾选后需重启本程序才生效。")
+        self.cb_pad.setChecked(not self.cfg["no_pad"])
+        self.cb_pad.toggled.connect(self._on_pad_toggle)
+        src.addWidget(self.cb_pad)
         v.addLayout(src)
 
         btns = QHBoxLayout()
@@ -792,13 +840,9 @@ class QuietWindow(QMainWindow):
 
 
 def main() -> int:
-    # ⛔ 单实例守卫必须最先做（与 agent_app 同一模块，勿再抄一份）：
-    #    多开=抢不到端口的僵尸，还占着 exe 文件让远程更新换不掉。
-    # ⛔ 必须绝对导入：本文件是 PyInstaller 顶层入口脚本，相对导入会
-    #    "attempted relative import with no known parent package"（实测）。
-    from gui.single_instance import acquire_or_exit
-    if not acquire_or_exit("ControlWall 被控端（静默）"):
-        return 0
+    # ⛔ 单实例守卫已提前到模块顶层（import agent.agent 之前），
+    #    这里不再重复抢互斥量 —— 否则第二次 CreateMutexW 会误判为
+    #    "已有实例"而把自己退出。见文件顶部注释（2026-12-02 事故）。
     from PySide6.QtWidgets import QApplication
     app = QApplication(sys.argv)
     app.setApplicationName("按键序列工具")

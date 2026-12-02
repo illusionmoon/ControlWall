@@ -17,6 +17,7 @@
    dist/backup_*/ 备份目录。
 """
 import datetime
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -84,8 +85,30 @@ def main() -> int:
         if r.returncode != 0:
             print(f"[build] {a} 打包失败 rc={r.returncode}", flush=True)
             return r.returncode
+    _copy_driver()
     print(f"[build] 完成 version={bid}。打完必跑：smoke_test + _scan_global_bug。", flush=True)
     return 0
+
+
+def _copy_driver() -> None:
+    """把 driver/ 随包分发到 dist/driver/（exe 旁边）。
+
+    ⛔ 这是被控端「安装内核组件」能点得动的关键：agent/driver_setup.py 的
+    _installer_path() 在 frozen 模式下**优先**找 exe 同目录的
+    driver/install-interception.exe（外部文件）。spec 只是把 driver 打进 exe
+    内部资源（onefile 兜底），真正随包分发的是这里 —— 少了它，用户点安装
+    就弹「找不到内置安装器」。
+    """
+    src = ROOT / "driver"
+    if not src.is_dir():
+        print("[build] 跳过 driver 拷贝：仓库 driver/ 不存在", flush=True)
+        return
+    dst = ROOT / "dist" / "driver"
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    n = len(list(dst.iterdir()))
+    print(f"[build] 已拷贝 driver/ → dist/driver/（{n} 项）", flush=True)
 
 
 if __name__ == "__main__":

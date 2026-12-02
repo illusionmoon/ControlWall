@@ -1491,6 +1491,48 @@ try:
 except Exception as _e:
     check("★ 宏回放判据套件", False, str(_e))
 
+# ============================================================
+# ★ 虚拟手柄槽位自愈（2026-12-02）：根因「ViGEm 虚拟手柄拿不到玩家1」。
+#   真相是「谁先插谁占低位」—— taskkill 强杀/异常退出残留的 Unknown 幽灵
+#   节点占住 XInput 槽位 0，新手柄只能落玩家2 → 游戏不认。判据锁死：
+#   清理幽灵节点(只删 Unknown 不动 OK)、用 XInputGetState 探测真实槽位
+#   （绝不用不可信的 get_index/get_user_index）、断开重连抢槽位 0、
+#   notification 回调用 weakref 隔离防 GC 崩溃。
+# ============================================================
+try:
+    import subprocess as _sp15
+    _t15 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_pad_slot.py")
+    _r15 = _sp15.run([sys.executable, _t15], capture_output=True, text=True,
+                     timeout=120, env=_child_env())
+    check("★ 虚拟手柄槽位自愈（清理幽灵节点/真实槽位探测/重连抢玩家1）",
+          _r15.returncode == 0,
+          (_r15.stdout or "").strip().splitlines()[-1] if _r15.stdout else "")
+    check("★ 手柄槽位判据脚本 stderr 必须干净",
+          not (_r15.stderr or "").strip(), (_r15.stderr or "")[:200])
+except Exception as _e:
+    check("★ 虚拟手柄槽位自愈判据套件", False, str(_e))
+
+# ============================================================
+# ★ 热重启不断连接（2026-12-02）：A.restart_agent 不动 HTTP server，
+#   点「重启服务」不打断主控端连接（纯远程场景下一断就连不回来）。
+#   判据锁死：监听 socket 前后同一 fd、/status 重启前后都 200、
+#   no_pad True->False 生效、pad.available 跟着变。
+# ============================================================
+try:
+    import subprocess as _sp16
+    _t16 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_restart_agent.py")
+    _r16 = _sp16.run([sys.executable, _t16], capture_output=True, text=True,
+                     timeout=120, env=_child_env())
+    check("★ 热重启不断连接（restart_agent 保 socket / 配置更新）",
+          _r16.returncode == 0,
+          (_r16.stdout or "").strip().splitlines()[-1] if _r16.stdout else "")
+    check("★ 热重启判据脚本 stderr 必须干净",
+          not (_r16.stderr or "").strip(), (_r16.stderr or "")[:200])
+except Exception as _e:
+    check("★ 热重启判据套件", False, str(_e))
+
 print(f"\n结果：{len(PASS)} 项通过 / {len(FAIL)} 项失败")
 for n in FAIL:
     print("  失败：" + n)

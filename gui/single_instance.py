@@ -40,6 +40,13 @@ def acquire_or_exit(app_title: str = "ControlWall 被控端") -> bool:
         return True                     # dev 模式不设闸（冒烟要并发起 agent）
     import ctypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # ⛔ CreateMutexW **成功新建**互斥量时不会动 last-error，GetLastError()
+    #    返回的是"上一个内核调用"的残留码。父进程（尤其 import psutil、
+    #    遍历进程等做大量 Win32 调用）可能留下 183(ALREADY_EXISTS) → 被
+    #    误判成"已有实例"，把正常的首次启动当第二实例杀掉（2026-12-02
+    #    "一个被控变两个"修复后又冒出"HostQuiet 单独冷启动必退"的真凶）。
+    #    必须先 SetLastError(0) 清残留，再调 CreateMutexW，才拿得到真实结果。
+    ctypes.set_last_error(0)
     h = k32.CreateMutexW(None, False, _MUTEX_NAME)
     if h and ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
         # ⛔ CW_SINGLEINSTANCE_SILENT=1：不弹框（自动化判据进程会卡在

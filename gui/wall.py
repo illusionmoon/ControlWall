@@ -1278,7 +1278,11 @@ class CameraWallWindow(QMainWindow):
             #    右键菜单、选中框全都按 hosts 下标找机器，过滤后位置会错位
             #    （表现为"右键删掉的是另一台"——这种错最伤）。
             gi = int(cam["id"]) if str(cam["id"]).isdigit() else i
-            tile.setName(cam.get("name", ""))
+            # 2026-12-03：IP 必须肉眼可见，不能只藏在 hover tooltip 里。
+            # 同名机器（比如两台 PC-A）靠 IP 才能分辨，右键报错也才知道是哪台。
+            _name = str(cam.get("name", "") or "").strip()
+            _ip = str(cam.get("ip", "") or "").strip()
+            tile.setName(f"{_name}  {_ip}" if _ip else _name)
             tile.setToolTip(str(cam.get("url", "")))
             tile.setAspect(cam.get("aspect", "fit"))
             # ⛔ 墙格子必须自己压低「帧率 + 分辨率」：
@@ -1690,8 +1694,12 @@ class CameraWallWindow(QMainWindow):
         for cam in self._targets()[:1]:
             self.open_remote(cam)
 
-    def open_remote(self, cam: dict) -> RemoteWindow:
-        """打开一个独立控制窗口（同一台机器不会重复开）。"""
+    def open_remote(self, cam: dict, force: bool = False) -> RemoteWindow:
+        """打开一个独立控制窗口（同一台机器不会重复开）。
+
+        force=True：用户明确双击/点菜单要打开，即使格子当前未连接也照开，
+        并立刻 showNormal + raise + activate 置前（2026-12-03 要求）。
+        """
         base = self._base(cam)
         # ⛔⛔⛔ 最后一道闸：绝不控制自己。
         #   前两道闸（自动/手动扫描跳自己）都可能被绕过：
@@ -1718,7 +1726,7 @@ class CameraWallWindow(QMainWindow):
         idx = next((i for i, c in enumerate(self.cams)
                     if self._base(c) == base), -1)
         tile = self.tiles[idx] if 0 <= idx < len(self.tiles) else None
-        if tile is None or not tile.is_connected():
+        if (tile is None or not tile.is_connected()) and not force:
             # ⛔ 光说"未连接"等于把球踢回给用户：我们知道它的 MAC，而机器很可能
             #    只是关机/睡了 —— 这时唯一有意义的动作就是替他发一包唤醒。
             woke = self._maybe_autowake(cam)
@@ -1731,9 +1739,22 @@ class CameraWallWindow(QMainWindow):
             except Exception:
                 pass
             return None
+        if force and (tile is None or not tile.is_connected()):
+            woke = self._maybe_autowake(cam)
+            try:
+                self.statusBar().showMessage(
+                    ("已自动发唤醒包。\n" if woke else "")
+                    + "已按你的要求强制打开控制窗；被控端未连接时画面会稍后出现或保持黑屏。",
+                    8000)
+            except Exception:
+                pass
         for w in list(self._remote_windows):
             try:
                 if w.base_url() == base:
+                    # 2026-12-03：双击列表里的被控端必须立刻看到窗口。
+                    # 最小化时 raise_() 不会还原窗口，必须 showNormal()；
+                    # 只 raise_ 不 activateWindow 时窗口会藏在别的窗口后面。
+                    w.showNormal()
                     w.raise_()
                     w.activateWindow()
                     return w
@@ -1744,7 +1765,9 @@ class CameraWallWindow(QMainWindow):
         win.closed.connect(self._on_remote_closed)
         self._remote_windows.append(win)
         win.show()
+        win.showNormal()
         win.raise_()
+        win.activateWindow()
         return win
 
     def _on_remote_closed(self, cam) -> None:
@@ -2058,7 +2081,12 @@ class CameraWallWindow(QMainWindow):
                 return
             except RuntimeError:
                 self._pad_panel = None
-        panel = GamepadPanel(lambda: self.cams, lambda: None, self._pad_tokens(), self)
+        def _focus_base() -> Optional[str]:
+            # 焦点机 = 当前选中格子那台被控机（无选中返回 None → 面板提示先选）
+            if 0 <= self.selected_index < len(self.cams):
+                return self._base(self.cams[self.selected_index])
+            return None
+        panel = GamepadPanel(lambda: self.cams, _focus_base, self._pad_tokens(), self)
         panel.setAttribute(Qt.WA_DeleteOnClose)
         panel.destroyed.connect(lambda _=None: setattr(self, "_pad_panel", None))
         self._pad_panel = panel
@@ -2074,6 +2102,9 @@ class CameraWallWindow(QMainWindow):
                 return
             from .gamepad import PadBroadcaster, GamepadPoller
             self._pad_bcast = PadBroadcaster(self._pad_tokens(), self)
+            # 发送失败（403 口令不对/连不上）以前全静默，只能在状态栏喊出来
+            self._pad_bcast.error.connect(
+                lambda m: self.statusBar().showMessage("手柄发送失败：" + m, 8000))
             self._pad_poller = GamepadPoller(0, 120, self)
             if not self._pad_poller.xinput().available:
                 self.statusBar().showMessage("读不到 XInput（手柄没插好？）", 5000)
@@ -2189,7 +2220,7 @@ class CameraWallWindow(QMainWindow):
             self.selected_index = idx
             for t, i in self.tile_index_map.items():
                 t.set_selected(i == idx)
-            self.open_remote(self.cams[idx])
+            self.open_remote(self.cams[idx], force=True)
 
     # ------------------------------------------------------------ 拖拽排序
     def _on_tile_drag_started(self) -> None:
@@ -2262,7 +2293,7 @@ class CameraWallWindow(QMainWindow):
             cam = self.cams[ctx_idx]
             menu.addSeparator()
             menu.addAction("打开控制窗口（完全控制）",
-                           lambda _=False, c=cam: self.open_remote(c))
+                           lambda _=False, c=cam: self.open_remote(c, force=True))
             menu.addAction("发送文字到这台…", lambda _=False, i=ctx_idx: self._send_text_at(i))
             m_combo = menu.addMenu("发送组合键")
             for label, keys in _COMBOS:

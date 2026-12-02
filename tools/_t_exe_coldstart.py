@@ -56,7 +56,11 @@ def cold_start(exe: str) -> bool:
         check(f"{os.path.basename(exe)} 文件存在", False, exe)
         return False
     kill_all()
-    time.sleep(1.0)
+    # ⛔ 单实例互斥量（Global\\ControlWallAgentSingle）在强杀进程后由内核
+    #    异步清理句柄，不是瞬时的。等待不足 → 新进程 CreateMutexW 误判
+    #    ERROR_ALREADY_EXISTS → 顶层守卫 sys.exit(0) 提前退出（2026-12-02）。
+    #    多等几秒确保互斥量归还，否则判据把"真 bug 修复"误报成"冷启动失败"。
+    time.sleep(3.0)
     p = subprocess.Popen([exe], cwd=os.path.dirname(exe))
     ok = False
     waited = 0

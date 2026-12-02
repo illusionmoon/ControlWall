@@ -3526,6 +3526,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _peer_name(self) -> str:
+        """读主控端上报的标识名（X-Client-Name 头）。
+
+        「谁在连我」的对方名字：主控端连过来时带上自己的本机名/自定义名，
+        被控端据此在 peers 列表里显示「是谁在连」，而不是只有一个冷冰冰的 IP。
+        没带（旧版主控端/浏览器直连）就返回空串，上层回落到 IP。
+        ⛔ 头里塞的是纯展示文本，绝不能拿它做任何权限/鉴权判断。
+        """
+        try:
+            v = str(self.headers.get("X-Client-Name", "") or "").strip()
+            return v[:64] if v else ""
+        except Exception:
+            return ""
+
     def _cors(self, extra=None):
         h = dict(CORS)
         if extra:
@@ -3892,6 +3906,7 @@ class Handler(BaseHTTPRequestHandler):
                 "scale0": s_eff,         # 客户端**原始**请求档（升档上限）
                 # 以下仅供 /peers 与面板显示（连接可见性，2026-10-12）：
                 "kind": kind, "peer": peer, "at": time.time(),
+                "peer_name": self._peer_name(),
                 "peer_port": (self.client_address or ("", 0))[1]
                 if self.client_address else 0,
             })
@@ -4840,33 +4855,7 @@ def start_agent() -> "ThreadingHTTPServer":
         parse_args()
     _raise_timer_resolution()     # sleep(2ms) 真睡 2ms，不然帧率被系统时钟砍半
     _STOP.clear()          # 允许多次「停止→启动」：上一轮的循环会在下一拍自己退出
-    threading.Thread(target=_capture_loop, daemon=True).start()
-    threading.Thread(target=_capture_watchdog, daemon=True).start()
-    threading.Thread(target=_watchdog, daemon=True).start()
-    _init_input_backend(getattr(ARGS, "inject_backend", None)
-                        if ARGS is not None else None)
-    _init_macro_backend(getattr(ARGS, "macro_backend", None)
-                        if ARGS is not None else None)
-    print(f"[input] 实时控制注入：{getattr(IN, 'name', '?')} —— {_input_note}",
-          flush=True)
-    print(f"[input] 宏回放注入：{macro_backend_name()}（选择={MACRO_MODE}）"
-          f" —— {macro_backend_note()}", flush=True)
-    ip = _lan_ip()
-    print(f"ControlWall Agent 已启动")
-    print(f"  本机屏幕: {_screen[0]}x{_screen[1]}")
-    print(f"  局域网流: http://{ip}:{ARGS.port}/stream")
-    print(f"  控制端在屏幕墙添加桌面源: desktop://{ip}:{ARGS.port}")
-    print(f"  口令保护: {'已启用（控制端须带 token）' if ARGS.token else '未启用（局域网免验证）'}", flush=True)
-    # 装驱动（vgamepad 自带 ViGEmBus 安装包，需管理员，装完要重启）
-    if ARGS.install_vigembus:
-        print(_install_vigembus(), flush=True)
-        return None
-    # 本机宏热键（可选）：完全脱离主控，在被控端自己录/放
-    if MACRO is not None and ARGS.macro_hotkey:
-        parts = [s.strip() for s in ARGS.macro_hotkey.split(",")]
-        rec = parts[0] if parts else ""
-        play = parts[1] if len(parts) > 1 else ""
-        print("  " + MACRO.bind_hotkeys(rec, play), flush=True)
+    _start_background()    # 采集/看门狗/注入/宏/手柄（与 restart_agent 同源）
 
     # 关键：HTTP 服务必须先起，再跑任何可能打印 / 初始化的逻辑 ——
     # 否则一旦后续 print 在非 UTF-8 控制台抛 UnicodeEncodeError，server 就永远起不来。
@@ -4914,27 +4903,6 @@ def start_agent() -> "ThreadingHTTPServer":
     except Exception:
         pass
 
-    # 虚拟手柄：会话一开始就建好（早于游戏启动，游戏才认得到这块柄）
-    if not ARGS.no_pad and _padmod is not None:
-        _padmod.DEFAULT_HZ = max(1, ARGS.pad_hz)
-        p = _padmod.get()
-        if p:
-            print(f"  虚拟手柄: 就绪（Xbox360 玩家 {p.player}，心跳 {ARGS.pad_hz}Hz）", flush=True)
-            if p.player != 1:
-                print(f"    [警告] 玩家号是 {p.player} 而不是 1：多数游戏只认玩家 1。"
-                      f"请确认本机只有一个被控端，并清理残留手柄设备节点"
-                      f"（pnputil /enum-devices /disconnected）", flush=True)
-        else:
-            print(f"  虚拟手柄: 不可用（{_padmod.error()}）—— 键鼠通道不受影响", flush=True)
-    # 退出时尽量回收虚拟手柄设备节点：避免残留节点导致下次启动被分配到玩家 2
-    # （正常关窗口已由 closeEvent / main() 清理；这里兜底覆盖异常退出等路径）
-    global _ATEXIT_PAD
-    if _padmod is not None and not _ATEXIT_PAD:
-        _ATEXIT_PAD = True
-        try:
-            atexit.register(lambda: _padmod.shutdown())
-        except Exception:
-            pass
     return srv
 
 
@@ -4955,6 +4923,89 @@ def stop_agent() -> None:
     if _padmod is not None:
         try:
             _padmod.shutdown()
+        except Exception:
+            pass
+
+
+def restart_agent(argv=None) -> None:
+    """热重启后台（采集/看门狗/虚拟手柄），**不动 HTTP server**。
+
+    供 GUI「重启服务」按钮调用：主控端正通过 HTTP/TCP 连着这台机器时，
+    重启配置（端口/画质/虚拟手柄开关等）不能把这条连接打断 —— 一断，
+    纯远程场景下主控端就再也连不回来，只能到机器前手动恢复。
+
+    所以这里只做「停后台 → 重解析配置 → 再起后台」，HTTP server 对象和
+    它 accept 到的所有连接原样保留（监听 socket 不 close）。端口改动是
+    例外：端口变了没法原地换绑，仍得走「停止服务→启动服务」的全量路径
+    （on_restart 里会先判断端口是否变化，变了就回退到全量重启）。
+
+    与 stop_agent() 的区别：stop_agent 只停不启动；这里停完立刻再起。
+    与 start_agent() 的区别：start_agent 会重新 bind HTTP server（端口
+    被占用时会报 10048）；这里明确跳过 bind，复用已存在的 server。
+    """
+    global _STOP
+    stop_agent()                       # 停采集/看门狗/手柄（_STOP.set + 回收）
+    if argv is not None:
+        parse_args(argv)               # 用新配置覆盖 ARGS（含 no_pad/画质等）
+    _start_background()                # 再起采集/看门狗/手柄，不碰 HTTP
+    _start_discovery()                 # stop_agent 里停了 UDP 发现，这里恢复
+
+
+def _start_background() -> None:
+    """起采集/看门狗/注入/宏/手柄等后台（start_agent 与 restart_agent 共用）。
+
+    ⛔ 同源铁律：start_agent 里这段原本内联，现抽出来 —— 起后台只此一处。
+    """
+    global _STOP, _ATEXIT_PAD, _padmod
+    _raise_timer_resolution()     # sleep(2ms) 真睡 2ms，不然帧率被系统时钟砍半
+    _STOP.clear()          # 允许多次「停止→启动」：上一轮的循环会在下一拍自己退出
+    threading.Thread(target=_capture_loop, daemon=True).start()
+    threading.Thread(target=_capture_watchdog, daemon=True).start()
+    threading.Thread(target=_watchdog, daemon=True).start()
+    _init_input_backend(getattr(ARGS, "inject_backend", None)
+                        if ARGS is not None else None)
+    _init_macro_backend(getattr(ARGS, "macro_backend", None)
+                        if ARGS is not None else None)
+    print(f"[input] 实时控制注入：{getattr(IN, 'name', '?')} —— {_input_note}",
+          flush=True)
+    print(f"[input] 宏回放注入：{macro_backend_name()}（选择={MACRO_MODE}）"
+          f" —— {macro_backend_note()}", flush=True)
+    ip = _lan_ip()
+    print(f"ControlWall Agent 已启动")
+    print(f"  本机屏幕: {_screen[0]}x{_screen[1]}")
+    print(f"  局域网流: http://{ip}:{ARGS.port}/stream")
+    print(f"  控制端在屏幕墙添加桌面源: desktop://{ip}:{ARGS.port}")
+    print(f"  口令保护: {'已启用（控制端须带 token）' if ARGS.token else '未启用（局域网免验证）'}", flush=True)
+    # 装驱动（vgamepad 自带 ViGEmBus 安装包，需管理员，装完要重启）
+    if ARGS.install_vigembus:
+        print(_install_vigembus(), flush=True)
+        return
+    # 本机宏热键（可选）：完全脱离主控，在被控端自己录/放
+    if MACRO is not None and ARGS.macro_hotkey:
+        parts = [s.strip() for s in ARGS.macro_hotkey.split(",")]
+        rec = parts[0] if parts else ""
+        play = parts[1] if len(parts) > 1 else ""
+        print("  " + MACRO.bind_hotkeys(rec, play), flush=True)
+
+    # 虚拟手柄：会话一开始就建好（早于游戏启动，游戏才认得到这块柄）
+    if not ARGS.no_pad and _padmod is not None:
+        _padmod.DEFAULT_HZ = max(1, ARGS.pad_hz)
+        p = _padmod.get()
+        if p:
+            print(f"  虚拟手柄: 就绪（Xbox360 玩家 {p.player}，真实 XInput 槽位 {p._slot}，"
+                  f"心跳 {ARGS.pad_hz}Hz）", flush=True)
+            if p.player != 1:
+                print(f"    [警告] 玩家号是 {p.player} 而不是 1：多数游戏只认玩家 1。"
+                      f"已自动清理残留幽灵节点并尝试重连抢槽位 0；"
+                      f"若仍不是玩家 1，说明槽位 0 被其他设备占着（UU/Steam 虚拟手柄、"
+                      f"物理手柄），或 ViGEmBus 驱动内部有残留 —— 请先关掉占位设备，"
+                      f"仍不行则重启本机再试", flush=True)
+    # 退出时尽量回收虚拟手柄设备节点：避免残留节点导致下次启动被分配到玩家 2
+    # （正常关窗口已由 closeEvent / main() 清理；这里兜底覆盖异常退出等路径）
+    if _padmod is not None and not _ATEXIT_PAD:
+        _ATEXIT_PAD = True
+        try:
+            atexit.register(lambda: _padmod.shutdown())
         except Exception:
             pass
 
