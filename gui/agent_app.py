@@ -1037,7 +1037,7 @@ class AgentWindow(QMainWindow):
         row_otp.addWidget(self.btn_otp)
         for k, v in (("服务：", self.lb_state), ("本机屏幕：", self.lb_screen),
                      ("采集后端：", self.lb_backend), ("注入层级：", self.lb_input),
-                     ("虚拟手柄：", self.lb_pad), ("当前按住：", self.lb_keys),
+                     ("被控端手柄：", self.lb_pad), ("当前按住：", self.lb_keys),
                      ("主控机填这个：", self.lb_lan), ("防火墙：", self.lb_fw),
                      ("开机自启：", self.lb_autostart),
                      ("远程唤醒：", self.lb_mac)):
@@ -1135,9 +1135,17 @@ class AgentWindow(QMainWindow):
         p = st.get("peers") or {}
         items = p.get("peers") or []
         n = int(p.get("n", 0) or 0)
-        ctrl = int(p.get("control", 0) or 0)
-        self.lb_peers.setText(
-            f"{n} 路（控制 {ctrl} · 观看 {n - ctrl}）" if n else "暂无连接")
+        # ⛔ 「控制」人数用 controls（按真实发过输入指令判），不用 peers.control
+        #    —— 后者是按 fps/尺寸猜的标签，控制窗刚开还没操作时会误显示。
+        ctl = st.get("controls") or {}
+        ctrl = int(ctl.get("n", 0) or 0)
+        names = [str(x) for x in (ctl.get("names") or [])]
+        if n:
+            who = ("：" + "、".join(names[:3])) if names else ""
+            self.lb_peers.setText(
+                f"{n} 路（控制 {ctrl} 人 · 观看 {max(0, n - ctrl)} 路）{who}")
+        else:
+            self.lb_peers.setText("暂无连接")
         sig = "|".join(f"{d.get('id')}:{d.get('kind')}:{d.get('peer')}:"
                        f"{d.get('fps')}:{d.get('scale')}" for d in items)
         if sig == getattr(self, "_peers_sig", None):
@@ -1196,9 +1204,12 @@ class AgentWindow(QMainWindow):
         self.lb_backend.setText(st.get("backend", "-"))
         self.lb_input.setText(st.get("input_backend", "-"))
         pad = st.get("pad", {})
+        # 文案与主控端两个手柄窗口对齐（"被控端手柄：…"），否则用户看到
+        # 「Xbox360 玩家 1」和「已就绪（虚拟手柄 60Hz）」会以为是两件事。
         if pad.get("available"):
-            self.lb_pad.setText(f"Xbox360 玩家 {pad.get('player')}（心跳 {pad.get('hz','?')}Hz）"
-                                 if pad.get("player") else "不可用")
+            self.lb_pad.setText(
+                f"已就绪（Xbox360 玩家 {pad.get('player')} · {pad.get('hz', '?')}Hz）"
+                if pad.get("player") else "已就绪（未被主控端占用）")
         else:
             self.lb_pad.setText("不可用（" + str(pad.get("reason", "")) + "）")
         self.lb_keys.setText(f"键 {st.get('keys',0)} / 钮 {st.get('buttons',0)}"

@@ -117,13 +117,22 @@ class _StatusProbe(QThread):
         self.result.emit(s)
 
 
+# ---- 与被控机「主控手柄」面板共用的样式：两套手柄 UI 以前颜色/字号各不相同，
+#      用户以为是两个功能（其实是"物理手柄广播"和"鼠标模拟手柄"）。
+PAD_TITLE = "虚拟手柄（鼠标操作 → 被控机的 Xbox360 手柄）"
+QSS_TARGET = "color:#cfe3ff; font-size:12px; font-weight:600;"
+QSS_STATUS = "color:#9fb2c8; font-size:12px;"
+QSS_HINT = "color:#6b7f99; font-size:11px;"
+
+
 class PadWindow(QDialog):
     """虚拟手柄窗口（非模态，可一直开着边看画面边操作）。"""
 
     def __init__(self, base_url: str, title: str = "", parent=None,
                  token: str = "") -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"虚拟手柄 — {title or base_url}")
+        self._target = title or base_url
+        self.setWindowTitle(f"{PAD_TITLE} — {self._target}")
         self.setWindowFlags(self.windowFlags() | Qt.Tool)
         self.sender = InputSender(base_url, token)
         self._base_url = base_url
@@ -131,8 +140,12 @@ class PadWindow(QDialog):
         self._active = False
 
         root = QVBoxLayout(self)
-        self.status = QLabel("手柄状态：检测中…")
-        self.status.setStyleSheet("color:#9fb2c8;font-size:12px")
+        self.lb_target = QLabel(f"目标：{self._target}")
+        self.lb_target.setStyleSheet(QSS_TARGET)
+        self.lb_target.setWordWrap(True)
+        root.addWidget(self.lb_target)
+        self.status = QLabel("被控端手柄：检测中…")
+        self.status.setStyleSheet(QSS_STATUS)
         root.addWidget(self.status)
 
         sticks = QHBoxLayout()
@@ -158,8 +171,10 @@ class PadWindow(QDialog):
             grid.addWidget(b, 3, i)
         root.addLayout(grid)
 
-        tip = QLabel("按住＝按下，松开＝释放；摇杆松手回中。空闲 10s 被控端自动回中。")
-        tip.setStyleSheet("color:#6b7f99;font-size:11px")
+        tip = QLabel("按住 = 按下，松开 = 释放；摇杆松手回中。\n"
+                     "空闲 10 秒被控端自动回中，关窗也会回中。\n"
+                     "（插在**主控机**上的真手柄请用墙菜单：手柄 → 主控手柄）")
+        tip.setStyleSheet(QSS_HINT)
         tip.setWordWrap(True)
         root.addWidget(tip)
 
@@ -191,7 +206,8 @@ class PadWindow(QDialog):
 
     def _on_probe_done(self, text: str) -> None:
         self._probing = False
-        self.status.setText(text)
+        # 统一前缀：两个手柄窗口第一行都是「目标：…」，第二行都是「…手柄：状态」
+        self.status.setText("被控端手柄：" + str(text or ""))
 
     # ---- 指令 ----
     def _btn(self, key: str, down: bool) -> None:
@@ -215,8 +231,14 @@ class PadWindow(QDialog):
     # ---- 生命周期 ----
     def closeEvent(self, ev) -> None:  # noqa: N802
         self.sender.send({"op": "pad_reset"})   # 关窗必回中
-        self.sender.release_all()
         self._keep.stop()
+        self._probe.stop()
+        # release_all + 结束发送线程（含同步镜像的那些），否则每开一次手柄窗
+        # 就留下 N 条常驻线程和 keep-alive 连接（同机多台时尤其明显）
+        try:
+            self.sender._shutdown()
+        except Exception:
+            self.sender.release_all()
         super().closeEvent(ev)
 
     def reject(self) -> None:

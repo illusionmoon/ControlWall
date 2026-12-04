@@ -1427,6 +1427,63 @@ def peers_snapshot() -> dict:
             "audit": bool(ARGS is None or not getattr(ARGS, "no_audit", False))}
 
 
+# --- 「谁在控制这台机器」（2026-12-04：多主控可见性） ----------------------
+# ⛔ 为什么不能复用 peers 里的 kind 标签：那个标签是**猜**出来的
+#    （fps>=20 且全尺寸就算 control），墙的格子只要带对参数也能自称 control，
+#    反过来控制窗被拥塞降档后还会掉成 view。真正的"控制"只有一条判据 ——
+#    这条链路**真的发过键鼠/手柄指令**。所以按对端 IP 独立记账。
+#    主控端在 /input 里带上 X-Client-Name，这里就能显示"谁"而不只是"哪个 IP"。
+_ctrl_lock = threading.Lock()
+_controllers: dict = {}          # peer -> {"peer","name","since","last","ops"}
+CTRL_TTL = 90.0                  # 超过这么久没有任何指令 = 不再算"正在控制"
+
+
+def note_controller(peer: str, name: str = "") -> None:
+    """记一笔「这条链路刚发过输入指令」。
+
+    ⛔ 键用 peer+name 而不是只用 peer：同一台机器上开两个主控端（测试/双屏
+       场景很常见）时，只用 IP 会把两个窗口合并成一个人，用户就看不到
+       「你 + 1 人」这个真实情况了。
+    """
+    peer = str(peer or "").strip()
+    if not peer:
+        return                       # 本地宏回放没有对端，不记
+    nm = str(name or "")[:64]
+    key = f"{peer}|{nm}" if nm else peer
+    now = time.time()
+    with _ctrl_lock:
+        c = _controllers.get(key)
+        if c is None:
+            _controllers[key] = {"peer": peer, "name": nm,
+                                 "since": now, "last": now, "ops": 1}
+        else:
+            if nm:
+                c["name"] = nm
+            c["last"] = now
+            c["ops"] = int(c.get("ops", 0)) + 1
+
+
+def controllers_snapshot() -> dict:
+    """当前正在控制本机的对端快照（按最近活动排序）。
+
+    ⛔ 与 status_dict()/peers_snapshot() 同款纪律：HTTP 侧和内联状态面板
+       都走这一个函数，绝不许各拼一份（加字段只改一处）。
+    """
+    now = time.time()
+    with _ctrl_lock:
+        for k, c in list(_controllers.items()):
+            if now - float(c.get("last", 0) or 0) > CTRL_TTL:
+                _controllers.pop(k, None)
+        items = [{"peer": c.get("peer", ""), "name": c.get("name", ""),
+                  "since": round(now - float(c.get("since", now)), 1),
+                  "idle": round(now - float(c.get("last", now)), 1),
+                  "ops": int(c.get("ops", 0))}
+                 for c in _controllers.values()]
+    items.sort(key=lambda d: d["idle"])
+    return {"n": len(items), "items": items,
+            "names": [str(d["name"] or d["peer"]) for d in items]}
+
+
 def kick_peer(cid: int) -> bool:
     """掐断某一路连接（按 peers 里的 id）。
 
@@ -2099,6 +2156,63 @@ def _small_jpeg(scale: float):
     return None
 
 
+def _small_jpeg_now(scale: float):
+    """缓存没命中时**当场**编一张小图（新连接首帧 / 静止画面的心跳兜底）。
+
+    ⛔⛔ 为什么必须有（2026-12-04 实测）：`_preset_small` 只在「有新帧要推」
+       时跑（采集循环里紧跟 `_frame_seq += 1`）。屏幕静止时 seq 不动，
+       于是「刚连上、而这一档从没被谁要过」的客户端永远取不到
+       `_small_jpeg`（返回 None）→ 推流线程一个字节都不写 → 客户端
+       10 秒握手超时 → 断开重连 → 周而复始。审计日志现场：
+       同一主控 IP 每隔 **10.0 秒** 开一次关一次（secs 全是 10.0），
+       用户看到的就是「格子一直未连接 / 另一个主控端看到未连接」。
+       这不是"网络不通"，是**我们没发首帧**。
+    ⛔ 只给 miss 的那一次兜底用：编完写回缓存（带当前 seq），后续帧照旧命中，
+       不会退化成"每个推送线程各自编码"的老路。
+    """
+    if cv2 is None or _np is None:
+        return None
+    if not (0 < scale < 1):
+        return None
+    key = round(float(scale), 3)
+    with _lock:
+        seq = _frame_seq
+        raw = _src_frame
+        full = _frame_jpeg
+    try:
+        if raw is not None:
+            src = raw
+        elif full:
+            src = cv2.imdecode(_np.frombuffer(full, dtype=_np.uint8),
+                               cv2.IMREAD_COLOR)
+            if src is None:
+                return None
+        else:
+            return None
+        h, w = src.shape[0], src.shape[1]
+        if h < 2 or w < 2:
+            return None
+        img = cv2.resize(src, (max(1, int(w * scale)), max(1, int(h * scale))),
+                         interpolation=cv2.INTER_AREA)
+        q = int(getattr(ARGS, "quality", 60) if ARGS is not None else 60)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if not ok:
+            return None
+        data = buf.tobytes()
+    except Exception:
+        return None
+    with _small_lock:
+        m = _small_cache["map"]
+        m[key] = {"seq": seq, "data": data, "t": time.time()}
+        # ⛔ 和 _preset_small 同款闸：scale 来自 query 参数（谁都能传），
+        #    只靠 round(,3) 也能凑出上千个键。档位数量异常就整体清空，
+        #    宁可让下一帧重编，也不能让缓存无上限涨。
+        if len(m) > 8:
+            m.clear()
+            m[key] = {"seq": seq, "data": data, "t": time.time()}
+    return data
+
+
 def _preset_small() -> None:
     """采集线程里把本帧**每种档位各编一次**，推送线程只取不编。
 
@@ -2693,8 +2807,12 @@ def _watchdog() -> None:
                   f"（失声 {silence:.1f}s / 按住 {held:.1f}s）", flush=True)
 
 
-def handle_input(op: dict) -> None:
-    """网络入口：口令校验 + 时间戳 + 可选录制，然后交给 _apply 执行。"""
+def handle_input(op: dict, peer: str = "", name: str = "") -> None:
+    """网络入口：口令校验 + 时间戳 + 可选录制，然后交给 _apply 执行。
+
+    peer/name：发起这条指令的主控端（IP + 自报名），用于「谁在控制我」。
+    ⛔ 两者都是**展示信息**，绝不能拿来做任何权限判断（和 X-Client-Name 同口径）。
+    """
     global _last_input_at, _last_press_at
     # 可选口令：启动时带 --token 则每条指令都必须携带，防止局域网内第三方劫持
     # ⚠️ ARGS 在模块级是 None（GUI 可直接 import 而不跑 parse_args），
@@ -2705,6 +2823,8 @@ def handle_input(op: dict) -> None:
                 not _otp_accept(op.get("token", "")):
             raise PermissionError("bad token")
     _last_input_at = time.time()
+    # 「谁在控制我」：真实指令才算（ping/pad_ping 也算续命，但仍是这条链路活着）
+    note_controller(peer, name)
     kind = op.get("op", "")
     if kind in ("down", "key") and op.get("down", True) is not False:
         _last_press_at = _last_input_at
@@ -3265,6 +3385,10 @@ def status_dict() -> dict:
         "audit_path": audit_path(),
         # 连接可见性：面板直接拿，不用再绕一圈 HTTP
         "peers": peers_snapshot(),
+        # 谁真的在控制本机（2026-12-04）：按「发过输入指令」判，
+        # 不是 peers.kind 那个猜出来的标签。墙用它显示「谁在控制」，
+        # 控制窗用它提示「还有别人在动这台机器」。
+        "controls": controllers_snapshot(),
         # 版本与程序名（2026-10-22 墙「更新被控端」用：按 exe 名匹配要推的
         # 新包、按 build 识别新旧。加字段只改 status_dict 一处 —— 同源铁律）
         "build": _build_id(), "exe": _exe_name(),
@@ -4332,7 +4456,9 @@ class Handler(BaseHTTPRequestHandler):
                     #    客户端显示无变化，_last_frame_ts 却持续刷新，不再误判。
                     if data and now - last_push >= STREAM_KEEPALIVE_SEC:
                         if 0 < eff < 1:
-                            hb = _small_jpeg(eff)   # 小图客户端就发小图
+                            # 小图客户端就发小图；缓存没命中时现场编一张
+                            # （否则这条流一个字节都发不出去，见 _small_jpeg_now）
+                            hb = _small_jpeg(eff) or _small_jpeg_now(eff)
                         else:
                             hb = data
                         if hb:
@@ -4350,6 +4476,12 @@ class Handler(BaseHTTPRequestHandler):
                     # 取采集线程预编好的小图；还没编好就跳过这一帧，
                     # ⛔ 别回退全尺寸：那会在换档瞬间灌一帧 300KB，带宽尖峰 + 解码卡顿
                     data = _small_jpeg(eff)
+                    if data is None:
+                        # ⛔⛔ 但「一次都没发过」不能跳过：新连接 + 静止桌面 +
+                        #    这一档从未被编过时，跳过 = 这条流永远 0 字节 →
+                        #    客户端 10s 握手超时 → 用户看到「未连接」（见
+                        #    _small_jpeg_now 的现场记录）。首帧必须现场编。
+                        data = _small_jpeg_now(eff)
                     if data is None:
                         time.sleep(_poll)
                         continue
@@ -4970,7 +5102,9 @@ class Handler(BaseHTTPRequestHandler):
                 ok = _clip_set(str(op.get("text", "")))
                 self._json({"ok": ok})
                 return
-            handle_input(op)
+            handle_input(op,
+                         peer=(self.client_address or ("", 0))[0],
+                         name=self._peer_name())
             self._json({"ok": True})
         except Exception as e:
             self._json({"error": str(e)}, 400)

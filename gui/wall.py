@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
 
 from .dialogs import AddHostDialog, ReorderDialog, ScanDialog, ScanThread
 from .i18n import _, current_lang, detect_lang, set_lang
-from .input import send_once
+from .input import send_once, client_name
 from .remote import RemoteWindow
 from .scan import local_ips, is_virtual_only_addr
 from .store import load_hosts, load_view, save_hosts, save_view
@@ -151,6 +151,80 @@ def _tunnel_addr(ip: str) -> bool:
         return a.is_loopback or a.is_multicast or a.is_unspecified
     except Exception:
         return False
+
+
+def occ_text(names, me: str) -> str:
+    """「谁在控制」角标文案（纯函数，便于断言；UI 只负责画）。
+
+    ⛔ 自己的名字要从"别人"里排掉：本机另开一个控制窗时，用户看到
+       "你 + 0 人" 会以为有鬼；显示"你正在控制"才是实话。
+    """
+    names = [str(x) for x in (names or [])]
+    if not names:
+        return ""
+    others = [x for x in names if x.lower() != str(me or "").lower()]
+    mine = len(names) - len(others)
+    if not others:
+        if mine <= 0:
+            return ""
+        # 同一台机器开多个控制窗（测试/双屏）时名字都等于本机名：
+        # 说"你正在控制"会漏掉"有两个窗口"这个事实。
+        return "● 你正在控制" if mine == 1 else f"● 你有 {mine} 个窗口在控制"
+    head = "、".join(others[:2]) + ("…" if len(others) > 2 else "")
+    if mine == 0:
+        return f"● {head} 控制中"
+    return f"● 你 + {len(others)} 人控制中"
+
+
+class _OccProbe(QThread):
+    """轮询各被控端「谁在控制我」（/status 的 controls 字段）。
+
+    ⛔ 为什么在墙这一层统一查，而不是每个格子各查一次：格子 × 台数 = N 条
+       连接 N 个线程，全在 UI 进程里，机器一多就先把自己拖慢。这里一个
+       后台线程串行查完一次性回主线程分发。
+    ⛔ 绝不发在 UI 线程（哪怕 /status 只要 3ms，失联时是 2s）。
+    """
+
+    result = Signal(dict)        # {base: {"n":.., "names":[..], "items":[..]}}
+
+    def __init__(self, targets, parent=None):
+        super().__init__(parent)
+        self._targets = targets          # [(base, token)]
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        import http.client
+        import json as _json
+        from urllib.parse import urlparse as _urlparse
+        out: dict = {}
+        for base, token in self._targets:
+            if self._stop:
+                return
+            try:
+                u = _urlparse(base if "://" in base else "http://" + base)
+                conn = http.client.HTTPConnection(
+                    u.hostname or "127.0.0.1", u.port or 27610, timeout=1.5)
+                try:
+                    headers = {"X-Client-Name": client_name()}
+                    if token:
+                        headers["X-Token"] = token
+                    conn.request("GET", "/status", headers=headers)
+                    body = conn.getresponse().read()
+                finally:
+                    conn.close()
+                st = _json.loads(body.decode("utf-8", "replace") or "{}")
+                ctl = st.get("controls") or {}
+                out[base] = {"n": int(ctl.get("n", 0) or 0),
+                             "names": list(ctl.get("names") or []),
+                             "items": list(ctl.get("items") or [])}
+            except Exception:
+                # 连不上的机器不写进结果：上层据此清掉旧角标（不能留着假"有人在控制"）
+                out[base] = {"n": 0, "names": [], "items": []}
+        if not self._stop:
+            self.result.emit(out)
 
 
 class _ExitAllWorker(QThread):
@@ -347,6 +421,14 @@ class CameraWallWindow(QMainWindow):
         self._stats_timer.setInterval(int(STATS_PERIOD_SEC * 1000))
         self._stats_timer.timeout.connect(self._update_stats)
         self._stats_timer.start()
+        # 「谁在控制这台」角标：每 3s 统一查一遍所有被控端的 /status.controls。
+        # ⛔ 只是显示，绝不参与"能不能开控制窗"的判断 —— 两台主控端同时控制
+        #    同一台是**允许**的（输入叠加），占用只用于"让你知道还有别人"。
+        self._occ_thread = None
+        self._occ_timer = QTimer(self)
+        self._occ_timer.setInterval(3000)
+        self._occ_timer.timeout.connect(self._poll_occupancy)
+        self._occ_timer.start()
         self.statusBar().setVisible(bool(view.get("showStatusBar", True)))
         self._apply_bg()
         # 记住的启动屏（--screen 或菜单选过）：show() 之后才挪得动，延后一拍
@@ -545,6 +627,101 @@ class CameraWallWindow(QMainWindow):
                 + (f" · {stamp}" if stamp else ""))
         except Exception:
             pass
+
+    # ------------------------------------------------- 谁在控制（占用角标）
+    def _poll_occupancy(self) -> None:
+        """每 3s 一次：后台查所有被控端的「当前控制者」。"""
+        t = self._occ_thread
+        if t is not None:
+            # ⛔ 必须 try：上一轮结束后 deleteLater 已经把 C++ 对象删了，
+            #    再调 t.isRunning() 会抛 "Internal C++ object already deleted"，
+            #    3s 一次的定时器就会开始刷异常栈。删掉就当没有。
+            try:
+                if t.isRunning():
+                    return           # 上一轮还没回来（有机器失联时最多 1.5s/台）
+            except RuntimeError:
+                t = None
+                self._occ_thread = None
+        targets = [(self._base(c), self._token(c)) for c in self.cams
+                   if self._base(c)]
+        if not targets:
+            return
+        w = _OccProbe(targets, self)
+        w.result.connect(self._apply_occupancy)
+        w.finished.connect(lambda w=w: self._on_occ_done(w))
+        self._occ_thread = w
+        w.start()
+
+    def _on_occ_done(self, w) -> None:
+        """线程收尾：先把引用清掉，再交给 Qt 删（顺序反了会留下悬空引用）。"""
+        if self._occ_thread is w:
+            self._occ_thread = None
+        try:
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _apply_occupancy(self, info: dict) -> None:
+        """把「谁在控制」写到对应格子上。
+
+        ⛔ 自己控制的要标出来（"你 + 1 人"）：否则用户会以为是别人在抢，
+           实际是自己另一个窗口。本机身份 = 本机名（和发出去的 X-Client-Name 同源）。
+        """
+        me = client_name()
+        for tile, idx in list(self.tile_index_map.items()):
+            if not (0 <= idx < len(self.cams)):
+                continue
+            base = self._base(self.cams[idx])
+            d = info.get(base) or {}
+            n = int(d.get("n", 0) or 0)
+            names = [str(x) for x in (d.get("names") or [])]
+            if n <= 0:
+                try:
+                    tile.set_occupancy("")
+                    # ⛔ 不能简单 setToolTip("")：会把「连不上该怎么修」
+                    #    （防火墙/代理那套提示）一起擦掉，那才是用户最需要的。
+                    tile._apply_error_tooltip()
+                except (RuntimeError, AttributeError):
+                    continue
+                continue
+            txt = occ_text(names, me)
+            if not txt:
+                continue
+            tip = "正在控制这台被控端的机器：\n" + "\n".join(
+                f"· {x}（本机）" if x.lower() == me.lower() else f"· {x}"
+                for x in names)
+            tip += "\n\n多台同时控制是允许的（输入叠加），但会互相干扰。"
+            try:
+                tile.set_occupancy(txt)
+                tile.setToolTip(tip)
+            except RuntimeError:
+                continue
+
+    # ------------------------------------------------- 同步控制（多窗口同操作）
+    def _sync_enabled(self) -> bool:
+        return bool(getattr(self, "act_sync", None) and self.act_sync.isChecked())
+
+    def _set_sync_from_remote(self, on: bool) -> None:
+        """控制窗里的「同步」勾选 → 唯一的状态源仍是墙上的 act_sync。"""
+        if getattr(self, "act_sync", None) is not None:
+            self.act_sync.setChecked(bool(on))
+        self._on_sync_toggled(bool(on))
+
+    def _sync_targets(self) -> list:
+        """同步目标 = 其它已打开控制窗的机器 [(base, token)]。
+
+        ⛔ 只同步「已经开着控制窗」的那几台：把指令发给没在看画面的机器
+           是纯粹的误操作（用户根本不知道它被执行了）。
+        """
+        if not self._sync_enabled():
+            return []
+        out = []
+        for w in list(self._remote_windows):
+            try:
+                out.append((w.base_url(), w.token()))
+            except RuntimeError:
+                continue
+        return out
 
     def _apply_bg(self) -> None:
         """墙背景图（借鉴源有 wallpaper）。空=原来的深色底。"""
@@ -980,6 +1157,17 @@ class CameraWallWindow(QMainWindow):
         self.act_cmd_all.setToolTip(
             "默认只发给选中的那一台；勾上后上面这些命令同时发给列表里所有机器")
         m_cmd.addAction(self.act_cmd_all)
+        m_cmd.addSeparator()
+        # ---- 同步控制（2026-12-04）：三台机器一个窗口同时操作 ----
+        self.act_sync = QAction("同步控制：一个窗口操作，所有控制窗同步", self,
+                                checkable=True)
+        self.act_sync.setToolTip(
+            "勾上后，在任意一个控制窗口里的键盘/鼠标/手柄操作会同时发给\n"
+            "**其它已打开的控制窗**对应的被控机（输入叠加，不是回放）。\n"
+            "用途：三台机器要做同一套操作（装同款软件、填同一张表）。\n"
+            "⛔ 只发给「已经开着控制窗」的机器；关掉的窗口不参与。")
+        self.act_sync.triggered.connect(self._on_sync_toggled)
+        m_cmd.addAction(self.act_sync)
         self.act_local_win = QAction("Win 类快捷键留给主控端本机", self, checkable=True)
         self.act_local_win.setChecked(self._local_win)
         self.act_local_win.setToolTip(
@@ -1072,12 +1260,22 @@ class CameraWallWindow(QMainWindow):
         self._screen_menu = m_view.addMenu("放到哪块屏")
         self._fill_screen_menu()
 
-        # ---- 手柄 ----
+        # ---- 手柄（两套界面刻意分开命名，别再让人以为是同一个东西）----
+        #   ①主控手柄 = 插在**主控机**上的物理手柄，广播给被控机；
+        #   ②虚拟手柄 = 用鼠标点出来的手柄，只对**一台**被控机生效（控制窗里开）。
         m_pad = mb.addMenu("手柄(&G)")
-        m_pad.addAction("主控手柄…", self.open_pad_panel)
+        a_gp = QAction("主控手柄（物理手柄 → 被控机）…", self)
+        a_gp.setToolTip("插在这台主控机上的 Xbox/国产手柄，状态广播给被控机的虚拟手柄")
+        a_gp.triggered.connect(self.open_pad_panel)
+        m_pad.addAction(a_gp)
         self.act_pad_all = QAction("手柄广播到全部被控机", self, checkable=True)
         self.act_pad_all.triggered.connect(self.toggle_pad_broadcast)
         m_pad.addAction(self.act_pad_all)
+        m_pad.addSeparator()
+        a_vp = QAction("虚拟手柄（鼠标操作，选中机）…", self)
+        a_vp.setToolTip("不开控制窗也能直接点：用鼠标按下/拖摇杆，目标是选中的那台被控机")
+        a_vp.triggered.connect(self.open_vpad_selected)
+        m_pad.addAction(a_vp)
         m_pad.addSeparator()
         m_pad.addAction(_("停止并全部回中"), self.stop_pad_all)
 
@@ -1760,7 +1958,10 @@ class CameraWallWindow(QMainWindow):
                     return w
             except RuntimeError:      # 已被 C++ 侧销毁
                 self._remote_windows.remove(w)
-        win = RemoteWindow(cam, self._cursor_mode, self._local_win, self)
+        win = RemoteWindow(cam, self._cursor_mode, self._local_win, self,
+                           sync_provider=self._sync_targets,
+                           sync_enabled=self._sync_enabled,
+                           sync_toggle=self._set_sync_from_remote)
         win.setAttribute(Qt.WA_DeleteOnClose)
         win.closed.connect(self._on_remote_closed)
         self._remote_windows.append(win)
@@ -1768,6 +1969,16 @@ class CameraWallWindow(QMainWindow):
         win.showNormal()
         win.raise_()
         win.activateWindow()
+        # 同步控制的可发现性（2026-12-04 用户："不知道怎么同时控制这 3 个窗"）：
+        # 开到第 2 个控制窗时提示一次，别让人去翻菜单才发现。
+        try:
+            if (len(self._remote_windows) == 2
+                    and not self.act_sync.isChecked()):
+                self.statusBar().showMessage(
+                    "要「一个操作同时控制多个窗口」？勾上 命令 → "
+                    "同步控制（或控制窗工具栏「同步到其它控制窗」）", 12000)
+        except Exception:
+            pass
         return win
 
     def _on_remote_closed(self, cam) -> None:
@@ -2092,6 +2303,42 @@ class CameraWallWindow(QMainWindow):
         self._pad_panel = panel
         panel.show()
         panel.raise_()
+
+    def open_vpad_selected(self) -> None:
+        """从墙直接给「选中的那台」开虚拟手柄窗口（不必先开控制窗）。"""
+        if not (0 <= self.selected_index < len(self.cams)):
+            self.statusBar().showMessage(
+                "先点一下要操作的那台机器（选中一个格子）再开虚拟手柄", 5000)
+            return
+        cam = self.cams[self.selected_index]
+        base = self._base(cam)
+        for w in list(self._pad_windows):
+            try:
+                if w.property("cw_base") == base:
+                    w.showNormal()
+                    w.raise_()
+                    w.activateWindow()
+                    return
+            except RuntimeError:
+                self._pad_windows.remove(w)
+        from .padwidget import PadWindow
+        win = PadWindow(base, str(cam.get("name", "")), self, self._token(cam))
+        win.setProperty("cw_base", base)
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        win.destroyed.connect(
+            lambda _=None, w=win: (self._pad_windows.remove(w)
+                                   if w in self._pad_windows else None))
+        self._pad_windows.append(win)
+        win.show()
+
+    def _on_sync_toggled(self, on: bool) -> None:
+        n = max(0, len(self._remote_windows))
+        if on:
+            self.statusBar().showMessage(
+                f"同步控制已开：在这些控制窗（{n} 个）之间的键鼠/手柄操作会互相叠加。"
+                "关掉：命令 → 取消勾选「同步控制」", 9000)
+        else:
+            self.statusBar().showMessage("同步控制已关（各窗口独立操作）", 5000)
 
     def toggle_pad_broadcast(self) -> None:
         if self.act_pad_all.isChecked():
@@ -2465,6 +2712,17 @@ class CameraWallWindow(QMainWindow):
             t.stop()
         try:
             self._stats_timer.stop()
+        except Exception:
+            pass
+        # 占用轮询也要停：线程还在跑时窗口销毁 → QThread destroyed while running
+        # ⛔ wait 必须比单台 /status 超时（1.5s）宽：stop 只能让它在
+        #    "当前这一台"回来后退出，等待太短等于没等，退出码就变 0xC0000409。
+        try:
+            self._occ_timer.stop()
+            t = self._occ_thread
+            if t is not None:
+                t.stop()
+                t.wait(3000)
         except Exception:
             pass
         super().closeEvent(ev)

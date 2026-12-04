@@ -355,6 +355,12 @@ class MjpegView(QWidget):
         #   stale = 断流后仍显示旧画面 —— 画面会压暗并打角标，绝不假装正常。
         self._status = "error"
         self._connecting_since = 0.0     # 进入 connecting 的时刻（握手超时判据用）
+        # 占用角标（「谁在控制这台」）：空串=不显示。由墙定时轮询 /status 后写入。
+        # ⛔ 与状态灯是**两件事**：状态灯说"画面通不通"，角标说"有没有别人在动它"。
+        #    以前没有这个，第二台主控端看到的就是一句"未连接"，完全看不出
+        #    是被另一台机器占着（2026-12-04 用户反馈）。
+        self._occ = ""
+        self._occ_tip = ""
         self._fail_kind = ""             # 最近一次失败的性质：handshake / stream / ""
         self._diag = None                # 后台诊断线程（判"连不上"的真实原因）
         self._diag_reason = ""           # host_down / no_agent / agent_online
@@ -535,6 +541,42 @@ class MjpegView(QWidget):
     def is_stale(self) -> bool:
         """True = 正在显示陈旧画面（当前没有数据流）。"""
         return self._status == "stale"
+
+    # ---- 占用角标（谁在控制这台） ----
+    def set_occupancy(self, text: str, tip: str = "") -> None:
+        """显示/清除「这台正被谁控制」角标。空串 = 没人控制。
+
+        ⛔ 不参与状态机：画面绿色 + 有人控制 是完全正常的状态，
+           绝不能因为它去改 _status（否则又把"有人在用"误报成"连不上"）。
+        """
+        text = str(text or "")
+        if text == self._occ and str(tip or "") == self._occ_tip:
+            return
+        self._occ = text
+        self._occ_tip = str(tip or "")
+        self.update()
+
+    def occupancy(self) -> str:
+        return self._occ
+
+    def _paint_occupancy(self, p: QPainter) -> None:
+        if not self._occ:
+            return
+        f = p.font()
+        f.setBold(True)
+        f.setPointSize(max(7, f.pointSize() - 1))
+        p.setFont(f)
+        fm = p.fontMetrics()
+        text = fm.elidedText(self._occ, Qt.ElideRight,
+                             max(60, self.width() - 28))
+        tw = fm.horizontalAdvance(text)
+        h = fm.height() + 6
+        r = QRectF(8.0, float(self.height() - h - 8), float(tw + 16), float(h))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(230, 120, 0, 205))     # 橙：有人在操作，但不是故障
+        p.drawRoundedRect(r, 4.0, 4.0)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(r, Qt.AlignCenter, text)
 
     # ---- 生命周期 ----
     def start(self, url: str, aspect: str = "fit") -> None:
@@ -1064,6 +1106,7 @@ class MjpegView(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter, msg)
             self._draw_ghost_cursor(p)
             self._paint_extra(p)
+            self._paint_occupancy(p)
             return
         target = self.rect()
         p.fillRect(target, Qt.black)
@@ -1090,6 +1133,7 @@ class MjpegView(QWidget):
                        "显示的是最后一帧 · 正在重连…")
         self._draw_ghost_cursor(p)
         self._paint_extra(p)
+        self._paint_occupancy(p)
 
     def _scaled_for(self, target: QRect) -> Optional[QImage]:
         """缩放结果缓存。

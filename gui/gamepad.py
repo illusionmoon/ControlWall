@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                QRadioButton, QVBoxLayout)
 
 from .input import InputSender
+from .padwidget import QSS_HINT, QSS_STATUS, QSS_TARGET
 
 # ---------------------------------------------------------------- XInput
 _DLL_NAMES = ("xinput1_4", "xinput1_3", "xinput9_1_0", "xinput1_2")
@@ -230,7 +231,15 @@ class PadBroadcaster(QObject):
 
 # ---------------------------------------------------------------- 面板
 class GamepadPanel(QDialog):
-    """主控手柄面板：选玩家号、选目标（全部/仅焦点）、看实时状态。"""
+    """主控手柄面板：选玩家号、选目标（全部/仅焦点）、看实时状态。
+
+    ⛔ 两套手柄的命名刻意区分开（2026-12-04 用户反馈"手柄 UI 混乱"）：
+       本类 = **插在主控机上的物理手柄**，广播给多台被控机；
+       gui/padwidget.PadWindow = **用鼠标点出来的虚拟手柄**，只对一台。
+       标题、第一行(目标)、第二行(状态)、提示文案、配色都对齐，避免看起来
+       像两个不相干的功能。真正的手柄状态（被控端可用性）只在被控端看得到，
+       所以这里显示的是**发送侧**状态：目标哪几台、按下了什么。
+    """
 
     def __init__(self,
                  hosts_provider: Callable[[], list],
@@ -238,9 +247,9 @@ class GamepadPanel(QDialog):
                  token: str = "",
                  parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("主控手柄（真手柄 → 被控机虚拟手柄）")
+        self.setWindowTitle("主控手柄（物理手柄 → 被控机的虚拟手柄）")
         self.setWindowFlags(self.windowFlags() | Qt.Tool)
-        self.resize(420, 320)
+        self.resize(440, 380)
 
         self._hosts_provider = hosts_provider
         self._focus_provider = focus_provider
@@ -252,6 +261,15 @@ class GamepadPanel(QDialog):
         self._last_state: Optional[dict] = None
 
         v = QVBoxLayout(self)
+
+        self.lb_target = QLabel("目标：未启用")
+        self.lb_target.setStyleSheet(QSS_TARGET)
+        self.lb_target.setWordWrap(True)
+        v.addWidget(self.lb_target)
+        self.lb_state = QLabel("主控手柄：（未启用）")
+        self.lb_state.setStyleSheet(QSS_STATUS)
+        self.lb_state.setWordWrap(True)
+        v.addWidget(self.lb_state)
 
         row = QHBoxLayout()
         row.addWidget(QLabel("玩家号："))
@@ -283,10 +301,13 @@ class GamepadPanel(QDialog):
         self.b_toggle.clicked.connect(self.toggle)
         v.addWidget(self.b_toggle)
 
-        self.lb_state = QLabel("（未启用）")
-        self.lb_state.setStyleSheet("font-family:Consolas,monospace; font-size:12px")
-        self.lb_state.setWordWrap(True)
-        v.addWidget(self.lb_state, 1)
+        # 实时状态（按键/摇杆）—— 和上面 lb_state 分开：一个是"发到哪几台"，
+        # 一个是"现在按了什么"，混在一行里以前根本看不清。
+        self.lb_live = QLabel("（未启用）")
+        self.lb_live.setStyleSheet(
+            "color:#9fb2c8; font-family:Consolas,monospace; font-size:12px")
+        self.lb_live.setWordWrap(True)
+        v.addWidget(self.lb_live, 1)
 
         # ⛔ 发送失败必须有地方看得见：以前 403/连不上全静默，
         #    "键鼠好好的、手柄就是没反应" 根本无从查起。
@@ -296,14 +317,17 @@ class GamepadPanel(QDialog):
         self.lb_err.hide()
         v.addWidget(self.lb_err)
 
-        tip = QLabel("手柄插在主控机上；被控机上不需要插任何东西。\n"
-                     "停止/关窗/手柄脱落都会自动给全部被控机发回中，不会卡摇杆。")
-        tip.setStyleSheet("color:#6b7f99; font-size:11px")
+        tip = QLabel("手柄插在**主控机**上；被控机上不需要插任何东西。\n"
+                     "停止/关窗/手柄脱落都会自动给全部被控机发回中，不会卡摇杆。\n"
+                     "（想用鼠标点着当手柄：控制窗工具栏「虚拟手柄…」）")
+        tip.setStyleSheet(QSS_HINT)
         tip.setWordWrap(True)
         v.addWidget(tip)
 
         self._refresh_targets()
         self._scan()
+        self._bases = self._current_bases()
+        self._set_target_text()
 
     # ------------------------------------------------------------ 目标
     def _refresh_targets(self) -> None:
@@ -337,30 +361,60 @@ class GamepadPanel(QDialog):
                 for i in range(self.lw_targets.count())
                 if self.lw_targets.item(i).checkState() == Qt.CheckState.Checked]
 
+    def _set_target_text(self) -> None:
+        """第一行永远是「目标：…」—— 与虚拟手柄窗口同一版式。"""
+        # 显示机器名而不是 http://ip:port（排查"发给谁了"时名字才认得出）
+        label = {}
+        try:
+            for h in (self._hosts_provider() or []):
+                u = str(h.get("url", "") or "").strip()
+                if u:
+                    label[u.rstrip("/")] = (str(h.get("name", "") or "").strip()
+                                            or u)
+        except Exception:
+            pass
+
+        def _n(b: str) -> str:
+            return label.get(str(b).rstrip("/"), str(b))
+
+        if not self._bases:
+            self.lb_target.setText("目标：无（先勾选被控机，或先双击进入某一台）")
+        elif len(self._bases) == 1:
+            self.lb_target.setText(f"目标：{_n(self._bases[0])}")
+        else:
+            self.lb_target.setText(f"目标：{len(self._bases)} 台 —— "
+                                   + "、".join(_n(b) for b in self._bases[:3])
+                                   + ("…" if len(self._bases) > 3 else ""))
+
     def _retarget(self) -> None:
+        # 目标文案随时跟着勾选变（没启用也要变，否则界面上写着"未启用"、
+        # 勾选列表却已经勾了两台，用户照样不知道会发给谁）
         if not self._running:
+            self._bases = self._current_bases()
+            self._set_target_text()
             return
         new = self._current_bases()
         self.bcast.drop(new)          # 不再控制的机器先回中
         self._bases = new
+        self._set_target_text()
         if not new:
-            self.lb_state.setText("没有可用目标（全播模式需要先添加被控机；"
-                                  "焦点模式需要先双击进入某一台）")
+            self.lb_state.setText("主控手柄：没有可用目标（全播要先添加被控机；"
+                                  "焦点模式要先双击进入某一台）")
 
     # ------------------------------------------------------------ 启停
     def _scan(self) -> None:
         x = XInput()
         if not x.available:
-            self.lb_state.setText(f"读不到 XInput（{x.error}）。\n"
+            self.lb_state.setText(f"主控手柄：读不到 XInput（{x.error}）。\n"
                                   f"请把手柄插好，并确认它是 XInput 模式。")
             self.b_toggle.setEnabled(False)
             return
         idxs = connected_indices(x)
         if not idxs:
-            self.lb_state.setText("未检测到手柄。插上 Xbox/国产手柄后再点「检测」。")
+            self.lb_state.setText("主控手柄：未检测到手柄。插上 Xbox/国产手柄后再点「检测」。")
         else:
             self.cb_index.setCurrentIndex(idxs[0])
-            self.lb_state.setText(f"检测到玩家号：{[i + 1 for i in idxs]}")
+            self.lb_state.setText(f"主控手柄：已就绪（玩家号 {[i + 1 for i in idxs]}）")
         self.b_toggle.setEnabled(True)
 
     def toggle(self) -> None:
@@ -375,12 +429,13 @@ class GamepadPanel(QDialog):
             return
         self._bases = self._current_bases()
         if not self._bases:
-            self.lb_state.setText("没有可用目标：先添加被控机，或先双击进入焦点机。")
+            self.lb_state.setText("主控手柄：没有可用目标 —— 先添加被控机，"
+                                  "或先双击进入焦点机。")
             return
         self.lb_err.hide()          # 新一轮启用，旧错误清掉
         self.poller = GamepadPoller(self.cb_index.currentIndex(), 120, self)
         if not self.poller.xinput().available:
-            self.lb_state.setText("XInput 不可用，无法读取手柄。")
+            self.lb_state.setText("主控手柄：XInput 不可用，无法读取手柄。")
             self.poller = None
             return
         self.poller.stateChanged.connect(self._on_state)
@@ -390,8 +445,9 @@ class GamepadPanel(QDialog):
         self.b_toggle.setText("■ 停止手柄控制")
         # ⛔ 把实际目标列出来：排查"手柄没反应"时第一件事就是确认发到了哪台。
         #    焦点模式下目标选错/没选中，这里一眼就能看出来。
-        self.lb_state.setText(f"已启用 → {len(self._bases)} 台目标，等待手柄输入…\n"
-                              + "\n".join(self._bases))
+        self._set_target_text()
+        self.lb_state.setText(f"主控手柄：已启用，等待手柄输入…"
+                              f"（{len(self._bases)} 台）")
 
     def stop(self) -> None:
         if self.poller is not None:
@@ -400,19 +456,23 @@ class GamepadPanel(QDialog):
         self.bcast.reset(self._bases)
         self._running = False
         self.b_toggle.setText("▶ 启用手柄控制")
-        self.lb_state.setText("（已停止，已给所有目标发回中）")
+        self.lb_state.setText("主控手柄：已停止（已给所有目标发回中）")
 
     # ------------------------------------------------------------ 状态
     def _on_state(self, st: dict) -> None:
         self._last_state = st
+        prev = self._bases
         self._bases = self._current_bases()
+        if self._bases != prev:
+            # 运行中目标被改了（删机/取消勾选）也要刷第一行，否则界面一直
+            # 停在"目标：3 台"，而实际只发给 2 台 —— 排查时最误导人。
+            self._set_target_text()
         if not self._bases:
-            self.lb_state.setText("目标列表为空（被控机被删了？）")
+            self.lb_state.setText("主控手柄：目标列表为空（被控机被删了？）")
             return
         self.bcast.dispatch(self._bases, st)
         btn = ",".join(st["buttons"]) or "—"
-        self.lb_state.setText(
-            f"目标 {len(self._bases)} 台\n"
+        self.lb_live.setText(
             f"按键：{btn}\n"
             f"LT {st['lt']:.2f}  RT {st['rt']:.2f}\n"
             f"左摇杆 ({st['lx']:.2f}, {st['ly']:.2f})   "
@@ -420,7 +480,7 @@ class GamepadPanel(QDialog):
 
     def _on_lost(self) -> None:
         self.bcast.reset(self._bases)
-        self.lb_state.setText("手柄已断开 —— 已给所有被控机发回中。\n"
+        self.lb_state.setText("主控手柄：手柄已断开 —— 已给所有被控机发回中。\n"
                               "重新插好后点「检测」再启用。")
         self._running = False
         self.b_toggle.setText("▶ 启用手柄控制")

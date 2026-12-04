@@ -30,6 +30,40 @@ from PySide6.QtCore import QObject, Qt, Signal
 PING_SEC = 2.0
 
 
+def client_name() -> str:
+    """本机标识名（随指令发给被控端，用于「谁在控制我」）。
+
+    ⛔ 只是展示文本：被控端拿它显示「谁在控制」，绝不做任何权限判断。
+       取机器名即可（用户认得出是哪台），失败就空串。
+    """
+    global _CLIENT_NAME
+    if _CLIENT_NAME is None:
+        try:
+            import socket as _s
+            _CLIENT_NAME = (_s.gethostname() or "")[:64]
+        except Exception:
+            _CLIENT_NAME = ""
+    return _CLIENT_NAME
+
+
+_CLIENT_NAME = None
+
+
+_LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _addr_key(host: str, port: int):
+    """把「地址」归一成可比较的键（只做回环别名，不做 DNS）。
+
+    ⛔ 不做 DNS：这函数在 UI 线程（set_mirrors）里跑，解析慢名字会卡界面。
+       真实局域网地址在 hosts.json 里是同一份字符串，直接相等即可。
+    """
+    h = str(host or "").lower()
+    if h in _LOOPBACK_NAMES:
+        h = "127.0.0.1"
+    return (h, int(port or 27610))
+
+
 class InputSender(QObject):
     """异步、限速地把输入事件 POST 到被控端（keep-alive 复用连接）。
 
@@ -47,6 +81,8 @@ class InputSender(QObject):
         # 端口缺省必须落回 agent 的 27610：写 80 会让整条控制链路静默失效
         self._port = u.port or (27610 if (u.scheme or "http") == "http" else 80)
         self._token = token or ""
+        self._own_base = f"{(u.scheme or 'http')}://{self._host}:{self._port}"
+        self._own_key = _addr_key(self._host, self._port)
         self._conn: http.client.HTTPConnection | None = None
         self._q: queue.Queue = queue.Queue(maxsize=64)
         self._pending_move = None        # 最新一条 move（每次被覆盖）
@@ -56,8 +92,80 @@ class InputSender(QObject):
         self._hold = False               # 当前是否有键/钮处于按住状态
         self._last_err = ""          # 上一条报错内容（去重用）
         self._last_err_at = 0.0      # 上一条报错时间（限频用）
+        self._stop = False           # 发送线程退出标志（镜像 sender 会动态增删）
+        # ---- 同步控制（2026-12-04）：一个窗口操作 → 多台被控机同时生效 ----
+        #   ⛔ 镜像本身绝不再带镜像（否则 A→B→A 成环，一条 move 无限放大）。
+        self._mirror_spec: list = []          # [(base, token)] 当前镜像目标
+        self._mirror_senders: dict = {}       # base -> InputSender
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
+
+    # ---- 同步控制 ----
+    def set_mirrors(self, mirrors) -> None:
+        """设置镜像目标 [(base_url, token)]；空列表 = 关掉同步。
+
+        ⛔ 只增删差异项：每次调用都重建 sender 会白掉一堆 TCP 连接，
+           输入延迟也就跟着抖（同机多台时尤其明显）。
+        """
+        want: list = []
+        for it in (mirrors or []):
+            try:
+                b, t = it
+            except Exception:
+                continue
+            b = str(b or "").rstrip("/")
+            if not b:
+                continue
+            # ⛔ 判「是不是自己」必须按 host:port 比，不能比字符串：
+            #    同一个被控端可能写成 127.0.0.1 / localhost / 不带 http://
+            #    三种形式，比字符串会漏判 → 指令发给自己 → 自我注入回环。
+            try:
+                uu = urlparse(b if "://" in b else "http://" + b)
+                key = _addr_key(uu.hostname or "", uu.port or 27610)
+            except Exception:
+                key = None
+            if key is not None and key == getattr(self, "_own_key", None):
+                continue
+            want.append((b, str(t or "")))
+        if want == self._mirror_spec:
+            return
+        self._mirror_spec = want
+        keep = {b for b, _ in want}
+        for b in list(self._mirror_senders):
+            if b not in keep:
+                s = self._mirror_senders.pop(b)
+                try:
+                    s._shutdown()
+                except Exception:
+                    pass
+        for b, t in want:
+            s = self._mirror_senders.get(b)
+            if s is not None and s._token != t:
+                self._mirror_senders.pop(b, None)
+                try:
+                    s._shutdown()
+                except Exception:
+                    pass
+                s = None
+            if s is None:
+                self._mirror_senders[b] = InputSender(b, t)
+
+    def mirror_count(self) -> int:
+        return len(self._mirror_senders)
+
+    def _shutdown(self) -> None:
+        self.release_all()
+        self._stop = True
+        try:
+            self._q.put_nowait({"op": "__stop__"})
+        except Exception:
+            pass
+        for s in list(self._mirror_senders.values()):
+            try:
+                s._shutdown()
+            except Exception:
+                pass
+        self._mirror_senders.clear()
 
     def _fail(self, msg: str) -> None:
         """报错：同样的话 5 秒内只说一次，免得刷屏。"""
@@ -71,6 +179,17 @@ class InputSender(QObject):
             pass
 
     def send(self, op: dict) -> None:
+        # 同步控制：先转给镜像目标（它们各自限速/重连/续命），再发本机这条链。
+        # ⛔ 内部哨兵（__stop__）绝不外发。
+        if self._mirror_senders and op.get("op") != "__stop__":
+            for s in list(self._mirror_senders.values()):
+                try:
+                    s.send(dict(op))
+                except Exception:
+                    pass
+        self._send_local(op)
+
+    def _send_local(self, op: dict) -> None:
         kind = op.get("op")
         # ⛔ 按住状态记账（2026-10-08 同类 BUG #2 的另一半）：
         #    被控端看门狗 SILENCE=6s「完全失声 → 松开一切」是防卡键的正确设计；
@@ -135,7 +254,9 @@ class InputSender(QObject):
                         pass
                 self._conn.request("POST", "/input", body=data,
                                    headers={"Content-Type": "application/json",
-                                            "Connection": "keep-alive"})
+                                            "Connection": "keep-alive",
+                                            # 被控端用它显示「谁在控制」；纯展示文本
+                                            "X-Client-Name": client_name()})
                 resp = self._conn.getresponse()
                 status = resp.status
                 resp.read()
@@ -160,7 +281,7 @@ class InputSender(QObject):
                     raise
 
     def _run(self) -> None:
-        while True:
+        while not self._stop:
             # ① 关键指令（up / key / release_all）优先：它们被延迟会卡键、漏键
             try:
                 op = self._q.get_nowait()
@@ -178,6 +299,8 @@ class InputSender(QObject):
                             op = self._q.get(timeout=0.2)
                         except queue.Empty:
                             continue
+            if op is not None and op.get("op") == "__stop__":
+                return
             if op is not None and op.get("op") == "move":
                 dt = time.time() - self._last_move
                 if dt < 0.008:            # 发送侧 125Hz 上限，别把 CPU 烧在空转上
@@ -250,7 +373,9 @@ def send_once(base_url: str, token: str, op: dict, timeout: float = 2.0) -> str:
         try:
             conn.request("POST", "/input", body=body,
                          headers={"Content-Type": "application/json",
-                                  "Connection": "close"})
+                                  "Connection": "close",
+                                  # 群发文字/组合键也要能被认成"谁在控制"
+                                  "X-Client-Name": client_name()})
             resp = conn.getresponse()
             resp.read()
             if resp.status == 401 or resp.status == 403:

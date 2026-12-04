@@ -1259,6 +1259,29 @@ except Exception as _e:
     check("★ 崩溃竞态判据套件", False, str(_e))
 
 # ============================================================
+# ★ 多主控端：谁在控制 / 能否同时控制 / 首帧必达 / 同步控制（2026-12-04）
+#   用户现场：两台主控端控制同一台时，第二台看到的是「未连接」。
+#   真根因不是网络：静止桌面上 _frame_seq 不动 → 新连接要的档位没人编过 →
+#   _small_jpeg 返回 None → 推流线程 0 字节 → 客户端 10s 握手超时 →
+#   断开重连（审计日志：同一 IP 每 10.0 秒开一次关一次，secs 全是 10.0）。
+#   判据：A 静态同源锁 / B 真 agent 双主控登记 + 首帧兜底 / C 镜像不成环。
+#   ⛔ 已做反向验证：把 handle_input(op) 改回不带 peer → B3/B5 立刻 FAIL。
+# ============================================================
+try:
+    import subprocess as _sp6m
+    _t6m = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_multictrl.py")
+    _r6m = _sp6m.run([sys.executable, _t6m], capture_output=True, text=True,
+                     timeout=300, env=_child_env())
+    check("★ 多主控端（占用可见·可同时控制·首帧必达·同步控制不成环）",
+          _r6m.returncode == 0,
+          (_r6m.stdout or "").strip().splitlines()[-1] if _r6m.stdout else "")
+    check("★ 多主控判据脚本 stderr 必须干净",
+          not (_r6m.stderr or "").strip(), (_r6m.stderr or "")[:200])
+except Exception as _e:
+    check("★ 多主控判据套件", False, str(_e))
+
+# ============================================================
 # ★ 宏编辑 / 热键 / 录制最小化（2026-10-29）：load_meta 往返、
 #   bind_hotkeys 可重入（重绑不叠挂、空串真解绑）、录制过滤热键键、
 #   agent.set_macro_hotkeys、面板双列/最小化/恢复/热键框、

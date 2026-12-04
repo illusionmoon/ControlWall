@@ -30,8 +30,16 @@ def check(name, cond, detail=""):
     print(f"  {'PASS' if cond else 'FAIL'}  ★ {name}   {detail}", flush=True)
 
 
-def run_entry(args, env_extra, seconds):
-    """起入口 → 等 seconds 秒 → 杀掉。返回 (输出全文, stage 日志内容或 '')。"""
+def run_entry(args, env_extra, seconds, marker="", wait_s=0.0):
+    """起入口 → 等 seconds 秒（或等 stage 里出现 marker，最多 wait_s 秒）→ 杀掉。
+
+    返回 (输出全文, stage 日志内容或 '')。
+
+    ⛔ 为什么不能只靠固定 seconds：实测同一份代码从进程启动到 "show() done,
+       exec" 是 6.2~10.8s（磁盘/杀软/负载都在影响），固定 9s 会随机假红
+       （smoke 里连挂三次、单独跑三次全过）。改成**轮询 marker**：断言不变
+       （仍必须真的到达 exec），只是不再用固定的墙钟去赌机器快慢。
+    """
     import tempfile
     tmp = tempfile.mkdtemp(prefix="cw_entry_smoke_")
     env = dict(os.environ)
@@ -48,14 +56,26 @@ def run_entry(args, env_extra, seconds):
     p = subprocess.Popen(args, cwd=_ROOT, env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, encoding="utf-8", errors="replace")
-    time.sleep(seconds)
+    sp = os.path.join(tmp, "CameraWall_wall_crash.log")
+    t0 = time.time()
+    deadline = time.time() + max(seconds, wait_s)
+    while time.time() < deadline:
+        if marker:
+            try:
+                if os.path.exists(sp) and marker in open(
+                        sp, encoding="utf-8", errors="replace").read():
+                    break
+            except Exception:
+                pass
+        elif time.time() - t0 >= seconds:
+            break
+        time.sleep(0.1)
     p.kill()
     try:
         out = p.communicate(timeout=10)[0] or ""
     except Exception:
         out = ""
     stage = ""
-    sp = os.path.join(tmp, "CameraWall_wall_crash.log")
     if os.path.exists(sp):
         stage = open(sp, encoding="utf-8", errors="replace").read()
     return out, stage
@@ -71,9 +91,12 @@ def scan(out, stage, tag):
 def main():
     # 1) wall_main：必须真跑到事件循环（2026-10-23 的 UnboundLocalError
     #    正好死在 QApplication 与 exec 之间，只有跑到 exec 才算过）
+    # ⛔ 轮询 "show() done, exec"（最多 25s）而不是固定 9s：实测同代码
+    #    6.2~10.8s 才到 exec，固定窗口随机假红（smoke 里连挂、单独跑全过）。
+    #    断言不变，只是不再拿机器快慢赌。
     out, stage = run_entry(
         [sys.executable, os.path.join(_ROOT, "wall_main.py"), "--no-scan"],
-        {}, 9)
+        {}, 9, marker="show() done, exec", wait_s=25)
     scan(out, stage, "wall_main")
     check("wall_main 到达事件循环（show() done, exec）",
           "show() done, exec" in stage, stage[-160:])

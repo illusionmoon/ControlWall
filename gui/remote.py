@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog,
                                QProgressDialog, QPushButton, QSizePolicy,
                                QToolBar, QVBoxLayout, QWidget)
 
-from .input import InputSender, qt_key_name, send_once
+from .input import InputSender, qt_key_name, send_once, client_name
 from .view import MjpegView
 
 # 「原画」：H.264 硬编硬解 + QImage 渲染（组件缺失时菜单自动隐藏）
@@ -720,6 +720,7 @@ class _PingWorker(QThread):
 
     rtt = Signal(float)                  # 毫秒；-1 = 失联
     controlCount = Signal(int)           # 正在控制这台被控端的主控数（含自己）
+    controlInfo = Signal(object)         # {"n":.., "names":[..]} 真实控制者（按指令判）
 
     def __init__(self, base: str, parent=None) -> None:
         super().__init__(parent)
@@ -747,8 +748,21 @@ class _PingWorker(QThread):
                     # 顺带解析控制者数量（多主控争抢提示用）
                     try:
                         st = _json.loads(body.decode("utf-8") or "{}")
-                        n_ctrl = int((st.get("peers") or {}).get("control", 0) or 0)
+                        # ⛔ 真正的控制者看 controls（按「发过输入指令」判），
+                        #    不是 peers.control 那个按帧率猜的标签 —— 后者在
+                        #    两个控制窗都被拥塞降档时会掉成 0，提示就消失了。
+                        ctl = st.get("controls") or {}
+                        n_ctrl = int(ctl.get("n", 0)
+                                     or (st.get("peers") or {}).get("control", 0)
+                                     or 0)
                         self.controlCount.emit(n_ctrl)
+                        # ⛔ 只有新被控端才有 controls 字段。老被控端发不出名单，
+                        #    就继续走 controlCount 的老提示；有的就只发这一条，
+                        #    免得同一件事被"数量"和"名单"两套 UI 各喊一遍。
+                        if "controls" in st:
+                            self.controlInfo.emit(
+                                {"n": n_ctrl,
+                                 "names": list(ctl.get("names") or [])})
                     except Exception:
                         pass
                 finally:
@@ -1215,11 +1229,21 @@ class RemoteWindow(QMainWindow):
     hookFocusLost = Signal()
 
     def __init__(self, cam: dict, cursor_mode: str = "ghost",
-                 local_win: bool = False, parent: Optional[QWidget] = None) -> None:
+                 local_win: bool = False, parent: Optional[QWidget] = None,
+                 sync_provider=None, sync_enabled=None,
+                 sync_toggle=None) -> None:
         super().__init__(parent)
         self.cam = dict(cam)
         self._local_win = bool(local_win)
         self._cursor_mode = cursor_mode
+        # ---- 同步控制（2026-12-04）----
+        #   provider：返回其它已打开控制窗的 [(base, token)]
+        #   enabled ：读墙上的唯一开关状态（这里**不存状态**，避免两处不一致）
+        #   toggle  ：把勾选写回墙上的 QAction
+        self._sync_provider = sync_provider
+        self._sync_enabled = sync_enabled
+        self._sync_toggle = sync_toggle
+        self._sync_act = None
         self._kb_hook = None
         self._hook_hwnd = 0              # 装钩那一刻缓存的本窗 HWND（见 _start_hook）
         self._hook_blurred = False       # 焦点已切走（用于只补发一次 release_all）
@@ -1293,7 +1317,13 @@ class RemoteWindow(QMainWindow):
         self._ping = _PingWorker(self._base())
         self._ping.rtt.connect(self._on_rtt)
         self._ping.controlCount.connect(self._on_control_count)
+        self._ping.controlInfo.connect(self._on_control_info)
         self._ping.start()
+        # 同步控制：每 1.5s 按墙上开关刷新镜像目标（目标随窗口开关变化）
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(1500)
+        self._sync_timer.timeout.connect(self._sync_tick)
+        self._sync_timer.start()
         self._hud_timer = QTimer(self)
         self._hud_timer.timeout.connect(self._update_hud)
         self._hud_timer.start(1000)
@@ -1491,6 +1521,16 @@ class RemoteWindow(QMainWindow):
         self.act_cursor.triggered.connect(self.toggle_cursor)
         tb.addAction(self.act_cursor)
         tb.addAction("虚拟手柄…", self.open_pad)
+        # 同步控制（2026-12-04）：勾上后这里的键鼠/手柄同时发给其它控制窗的机器。
+        # ⛔ 状态源在墙上的 act_sync（这里只读/回写），别在本窗口另存一份布尔值。
+        self._sync_act = QAction("同步到其它控制窗", self, checkable=True)
+        self._sync_act.setToolTip(
+            "勾上后，在这个窗口里的键盘/鼠标/手柄操作会同时发给\n"
+            "其它已打开控制窗对应的被控机 —— 多台机器一套操作。\n"
+            "关掉：再点一次，或墙菜单 命令 → 同步控制")
+        self._sync_act.triggered.connect(self._on_sync_checked)
+        self._sync_act.setVisible(bool(self._sync_toggle))
+        tb.addAction(self._sync_act)
         tb.addSeparator()
         tb.addAction("全屏 (F11)", self.toggle_fullscreen)
         act_exit = QAction("断开 (Ctrl+Alt+Q)", self)
@@ -1515,6 +1555,56 @@ class RemoteWindow(QMainWindow):
 
     def base_url(self) -> str:
         return self._base()
+
+    def token(self) -> str:
+        """同步控制要把这台的口令一起带给别的窗口（每台口令可能不同）。"""
+        return str(self.cam.get("token", "") or "")
+
+    # ---- 同步控制：一个窗口操作 → 其它控制窗的机器也执行 ----
+    def _on_sync_checked(self, on: bool) -> None:
+        try:
+            if self._sync_toggle is not None:
+                self._sync_toggle(bool(on))
+        except Exception:
+            pass
+        self._sync_tick()
+
+    def _sync_tick(self) -> None:
+        try:
+            on = bool(self._sync_enabled and self._sync_enabled())
+            bases = list(self._sync_provider() if self._sync_provider else [])
+        except Exception:
+            on, bases = False, []
+        own = self._base().rstrip("/")
+        mirrors = [(b, t) for (b, t) in bases
+                   if str(b or "").rstrip("/") != own] if on else []
+        sender = self._sender
+        if sender is not None:
+            sender.set_mirrors(mirrors)
+        pad = getattr(self, "_pad_win", None)
+        if pad is not None:
+            try:
+                pad.sender.set_mirrors(mirrors)
+            except Exception:
+                pass
+        if self._sync_act is not None:
+            try:
+                if self._sync_act.isChecked() != on:      # 墙上关掉要同步回勾选框
+                    self._sync_act.blockSignals(True)
+                    self._sync_act.setChecked(on)
+                    self._sync_act.blockSignals(False)
+            except RuntimeError:
+                self._sync_act = None
+        txt = (f"同步：{len(mirrors)} 台" if on else "")
+        if txt != getattr(self, "_sync_txt", ""):
+            self._sync_txt = txt
+            # 常驻在状态栏右侧，不抢临时消息
+            if not hasattr(self, "_sync_lbl"):
+                self._sync_lbl = QLabel("", self)
+                self._sync_lbl.setStyleSheet(
+                    "color:#e07b00; padding:0 8px; font-size:12px; font-weight:600;")
+                self.statusBar().addPermanentWidget(self._sync_lbl)
+            self._sync_lbl.setText(txt)
 
     def set_cam_name(self, name: str) -> None:
         """墙里改了名字，已开的控制窗标题要跟着变。
@@ -1604,6 +1694,16 @@ class RemoteWindow(QMainWindow):
             # 用 destroyed 信号清掉，避免下次误判 isVisible 抛异常。
             win.destroyed.connect(lambda: setattr(self, "_pad_win", None))
             self._pad_win = win
+            # 同步控制期间开的手柄，也要跟着同步（否则"键鼠同步了、手柄没同步"
+            # 是最难查的那种"一半有效"）
+            try:
+                if self._sync_enabled and self._sync_enabled():
+                    own = self._base().rstrip("/")
+                    win.sender.set_mirrors(
+                        [(b, t) for (b, t) in (self._sync_provider() or [])
+                         if str(b or "").rstrip("/") != own])
+            except Exception:
+                pass
             win.show()
             win.raise_()
         except Exception as e:
@@ -2742,6 +2842,41 @@ class RemoteWindow(QMainWindow):
     def _on_rtt(self, ms: float) -> None:
         self._rtt = ms
 
+    def _on_control_info(self, info: dict) -> None:
+        """把「还有谁在控制这台」常驻显示在 HUD 里（不刷弹窗）。
+
+        ⛔ 以前只有一条 8 秒就消失的状态栏消息，用户一低头就错过了；
+           而且用 peers.control（按帧率猜）会在降档时误消失。
+        """
+        try:
+            n = int((info or {}).get("n", 0) or 0)
+            names = [str(x) for x in ((info or {}).get("names") or [])]
+        except Exception:
+            return
+        # 收到过名单 = 被控端能说清"是谁"了，_on_control_count 的老提示就别再插嘴
+        self._ctrl_info_live = True
+        me = client_name()
+        others = [x for x in names if x.lower() != me.lower()]
+        txt = ""
+        col = "#9fb0c0"
+        if others:
+            txt = f"⚠ {len(others)} 个主控端也在控制：{ '、'.join(others[:2]) }"
+            col = "#e53935"
+        elif n <= 0:
+            # 自己还没发过指令（刚打开窗口）＝ 暂时没人控制，不必提示
+            txt = ""
+        if txt == getattr(self, "_ctrl_txt", ""):
+            return
+        self._ctrl_txt = txt
+        if not hasattr(self, "_ctrl_lbl"):
+            self._ctrl_lbl = QLabel("", self)
+            self._ctrl_lbl.setStyleSheet("padding:0 8px; font-size:12px;")
+            self.statusBar().addPermanentWidget(self._ctrl_lbl)
+        self._ctrl_lbl.setText(txt)
+        self._ctrl_lbl.setStyleSheet(
+            f"color:{col}; padding:0 8px; font-size:12px;"
+            + (" font-weight:600;" if others else ""))
+
     def _on_control_count(self, n: int) -> None:
         """多主控争抢感知：control>1 说明除自己外还有别人在控制这台被控。
 
@@ -2751,6 +2886,10 @@ class RemoteWindow(QMainWindow):
         """
         prev = int(getattr(self, "_ctrl_seen", 0) or 0)
         self._ctrl_seen = n
+        if getattr(self, "_ctrl_info_live", False):
+            # 新被控端已能用 controls 说清"是谁在控制"，常驻标签是唯一出口。
+            # ⛔ 这里再来一条 8 秒消息 = 同一事实两套 UI（用户已反馈 UI 混乱）。
+            return
         if n > 1 and n != prev:
             self.statusBar().showMessage(
                 f"⚠ 已有 {n} 个主控端正在控制这台被控端（含本机）——"
@@ -3150,6 +3289,14 @@ class RemoteWindow(QMainWindow):
                 pass
         self._stop_hook()                # 全局钩子必须卸：不卸本机打字也被吞
         self.view.detach()               # 发 release_all 再断（release_all 已异步）
+        # 同步控制：关窗必须先把**镜像目标**的键松开并断开，否则那些机器
+        # 会卡着最后按住的键（它们收不到本窗的 release_all 就没人松了）。
+        try:
+            self._sync_timer.stop()
+            if self._sender is not None:
+                self._sender._shutdown()
+        except Exception:
+            pass
         self.view.shutdown()             # 停解码线程（stop 只断流）
         self._hud_timer.stop()
         # ⛔ 记住关闭时的位置/大小（全屏时别存：不然下次一开就是全屏）。
