@@ -1214,6 +1214,51 @@ except Exception as _e:
     check("★ 防火墙自愈判据套件", False, str(_e))
 
 # ============================================================
+# ★ keep-alive 连接泄漏（2026-12-04 事故：被控端跑几十分钟后主控端彻底
+#   连不上，只有重启被控端才恢复）。根因 HTTP/1.1 keep-alive +
+#   BaseHTTPRequestHandler.timeout=None → 对端静默消失时 Handler 线程
+#   永久卡在 readline()，累积到 listen backlog 占满。
+#   判据：攥住 N 条静默连接 → 线程数涨 → 等空闲超时 → 必须回落。
+#   ⛔ 已做反向验证：timeout=None 时线程不回落（B2/B3 FAIL），非恒真判据。
+# ============================================================
+try:
+    import subprocess as _sp5f
+    _t5f = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_conn_leak.py")
+    _r5f = _sp5f.run([sys.executable, _t5f], capture_output=True, text=True,
+                     timeout=300, env=_child_env())
+    check("★ keep-alive 连接泄漏（静默连接必被空闲超时回收）",
+          _r5f.returncode == 0, (_r5f.stdout or "").strip().splitlines()[-1] if _r5f.stdout else "")
+    check("★ 连接泄漏判据脚本 stderr 必须干净",
+          not (_r5f.stderr or "").strip(), (_r5f.stderr or "")[:200])
+except Exception as _e:
+    check("★ 连接泄漏判据套件", False, str(_e))
+
+# ============================================================
+# ★★ 被控端「自己断 / 自己退出」（2026-12-04 生产事故）
+#   真凭实据：事件日志 Application Error → _ctypes.pyd / 0xc0000005
+#   （版本 2026.12.4.937，pid 19004，跑了 79 分钟后猝死）；
+#   审计日志 stream_open 916 / close 642（漏 274）。
+#   ① 采集器竞态：重建线程 release(_cam) 与采集线程 grab() 并发 → AV
+#   ② 重建卡死 → 采集永久不产帧 → 流 handler 从不写 socket → 幽灵线程
+#   判据：A 结构锁 / B 黑匣子真留栈 / C 看门狗降级 / D 零帧孤儿回收 / E 竞态违规=0
+#   ⛔ 已做反向验证：①空锁 → E 违规 58 次；②去掉 last_io 期限 → D FAIL。
+# ============================================================
+try:
+    import subprocess as _sp6c
+    _t6c = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_agent_crash_race.py")
+    _r6c = _sp6c.run([sys.executable, _t6c], capture_output=True, text=True,
+                     timeout=600, env=_child_env())
+    check("★ 被控端「自己断/自己退出」（竞态+卡死+黑匣子+孤儿）",
+          _r6c.returncode == 0,
+          (_r6c.stdout or "").strip().splitlines()[-1] if _r6c.stdout else "")
+    check("★ 崩溃竞态判据脚本 stderr 必须干净",
+          not (_r6c.stderr or "").strip(), (_r6c.stderr or "")[:200])
+except Exception as _e:
+    check("★ 崩溃竞态判据套件", False, str(_e))
+
+# ============================================================
 # ★ 宏编辑 / 热键 / 录制最小化（2026-10-29）：load_meta 往返、
 #   bind_hotkeys 可重入（重绑不叠挂、空串真解绑）、录制过滤热键键、
 #   agent.set_macro_hotkeys、面板双列/最小化/恢复/热键框、

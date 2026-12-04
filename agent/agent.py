@@ -79,6 +79,108 @@ except Exception:
 
 from PIL import Image, ImageGrab
 
+
+# ---------------------------------------------------------------- 黑匣子
+# ⛔⛔ 2026-12-04 生产事故：ControlWallHost.exe 跑 1~2 小时后整个进程消失，
+#    Windows 事件日志只有一行 `Application Error / _ctypes.pyd / 0xc0000005`，
+#    **一句 Python 栈都没有**。原因有三：
+#      ① 访问冲突（AV）不是 Exception，try/except 抓不到；
+#      ② 被控端进程**没装 faulthandler**（主控墙装了，被控端漏了）；
+#      ③ Quiet 版 console=False，sys.stderr 是 None，所有 print/traceback 全丢。
+#    这导致连"哪个线程、哪一行"都不知道，只能靠代码考古。
+#    这里补齐：faulthandler 全线程栈 + stderr 落盘 + 每会话 build 横幅。
+_CRASH_LOG = os.environ.get("CW_CRASH_LOG") or os.path.join(
+    __import__("tempfile").gettempdir(), "CameraWall_agent_crash.log")
+
+
+class _Tee:
+    """stdout/stderr 双写：日志文件 + 原流（frozen 无控制台时原流为 None）。"""
+
+    def __init__(self, path: str, orig=None) -> None:
+        self._f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+        self._orig = orig
+
+    def write(self, s):
+        try:
+            self._f.write(s)
+        except Exception:
+            pass
+        if self._orig is not None:
+            try:
+                self._orig.write(s)
+            except Exception:
+                pass
+        return len(s)
+
+    def writelines(self, lines):
+        for x in lines:
+            self.write(x)
+
+    def flush(self):
+        for x in (self._f, self._orig):
+            try:
+                if x is not None:
+                    x.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        if self._orig is not None and hasattr(self._orig, "fileno"):
+            return self._orig.fileno()
+        raise OSError("Tee has no fileno")
+
+
+def _install_crash_log() -> None:
+    """装黑匣子（幂等；任何异常都不许影响服务）。"""
+    try:
+        import faulthandler
+        # 日志超过 2MB 就滚一份，避免长期运行无限增长
+        try:
+            if os.path.getsize(_CRASH_LOG) > 2 * 1024 * 1024:
+                os.replace(_CRASH_LOG, _CRASH_LOG + ".1")
+        except Exception:
+            pass
+        f = open(_CRASH_LOG, "a", encoding="utf-8", errors="replace", buffering=1)
+        try:
+            from version import BUILD_ID as _b
+        except Exception:
+            _b = "dev"
+        # ⛔ 会话横幅：跨版本追加同一份文件，分析时**必须先按 build 归版**
+        f.write(f"\n===== ControlWall agent build {_b} start "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
+                f"=====\n")
+        f.flush()
+        faulthandler.enable(file=f, all_threads=True)
+        # ⛔ 只在「没有控制台」时才接管 sys.stdout/stderr（frozen console=False
+        #    时它们是 None，print/traceback 全丢）。dev / 冒烟里控制台是好的，
+        #    接管会让输出双写、破坏冒烟的输出解析。
+        if sys.stderr is None:
+            sys.stderr = _Tee(_CRASH_LOG, None)
+        if sys.stdout is None:
+            sys.stdout = _Tee(_CRASH_LOG, None)
+        _orig_hook = sys.excepthook
+
+        def _hook(t, v, tb):
+            try:
+                traceback.print_exception(t, v, tb)
+            except Exception:
+                pass
+            try:
+                _orig_hook(t, v, tb)
+            except Exception:
+                pass
+
+        sys.excepthook = _hook
+        print(f"[crashlog] 黑匣子已启用（build={_b}）：{_CRASH_LOG}", flush=True)
+    except Exception as e:                     # pragma: no cover
+        print(f"[crashlog] 启用失败（不影响服务）：{e}", flush=True)
+
+
+_install_crash_log()
+
 # H.264 硬编（「原画 60fps」）：MF NVENC + D3D11 计算着色器色彩转换。
 # ⛔ cwmf（项目根，纯 ctypes）与 mfenc（本目录）都不引入新重量级依赖；
 #    dxcam 已经在用 comtypes，mfenc 只是复用它的设备与接口定义。
@@ -240,6 +342,29 @@ _frame_seq = 0             # 帧序号，供流等待新帧
 _backend = "gdi"
 _cam = None
 _backend_note = ""
+
+# ⛔⛔ 2026-12-04 生产事故：`_cam` 的**生命周期锁**（进程退出级崩溃的元凶）
+#   现象：ControlWallHost.exe 跑 1~2 小时后整个进程消息框消失，
+#         事件日志 `Application Error` → 模块 `_ctypes.pyd`、异常码 **0xc0000005**。
+#   根因：`_rebuild_capture()` 在**独立线程**里 `old.release()` + `_cam = cam`，
+#         而采集线程同一时刻正在 `_cam.grab()`。dxcam 底下是 comtypes/ctypes
+#         持有 D3D11/DXGI 指针 —— 对方 release 之后继续 grab 就是**访问已释放
+#         的 COM 对象**，在 ctypes 内部 memcpy/虚表调用处直接 AV → 进程猝死，
+#         Python 层抓不到（不是 Exception），faulthandler 也没装 → 无任何栈。
+#   修法：所有 `_cam` 的取用与摘除都在 `_cam_lock` 内完成（见 _grab_jpeg /
+#         _rebuild_capture）。⛔ `dxcam.create()` 绝不能在锁内调（它自己可能
+#         卡几分钟，会把采集线程整个堵死）——只把「摘旧 / 挂新」这两步入锁，
+#         中间 `_cam=None` 的空窗期采集线程看到 None 会直接返回「没帧」。
+_cam_lock = threading.Lock()
+# 重建代次：看门狗放弃某个卡死的重建线程后 +1，卡死线程醒来若发现代次变了
+# 就不再 `_cam = cam`（否则它会把已经降级成 GDI 的进程又拽回半死状态）。
+_cam_epoch = 0
+# ⛔⛔ 编码器锁（2026-12-04）：`mfenc.H264Host` 会把 `cam._device.device` 这个
+#   **裸 D3D11 COM 指针**存进 GPUColorConv。相机一被 release，编码器里的指针
+#   就悬空，下一帧 feed 就是 0xc0000005 —— 和采集竞态同一类死法。
+#   所以「销毁编码器」必须和「摘相机」原子发生，并且和 `feed()` 互斥。
+#   ⛔ 固定加锁顺序 **_enc_lock → _cam_lock**（反过来会死锁）。
+_enc_lock = threading.Lock()
 
 # ---------------------------------------------------------------- 多显示器
 # 以前写死 output 0（第一屏），双屏用户想看副屏只能把窗口拖过来。
@@ -856,7 +981,11 @@ def _grab():
         return Image.new("RGB", (sw or 1280, sh or 720), (0, 0, 0))
     if _backend == "dxgi":
         try:
-            f = _cam.grab()
+            # ⛔ 同 _grab_jpeg：取帧必须与重建线程的 release 互斥（见 _cam_lock）
+            with _cam_lock:
+                if _cam is None:
+                    return None
+                f = _cam.grab()
         except Exception as e:
             # ⛔ 异常**必须**计进 _grab_err，不能只 return None。
             #    None 的语义是"这一瞬间屏幕没变"（grab_none），异常是
@@ -977,17 +1106,24 @@ def _grab_jpeg(want_full: bool = True):
         # ⛔⛔ 必须**当场重建**，不能只返回 None —— 返回 None 会让采集循环把它
         # 当成「屏幕静止」而永不重建（故障注入实测：注入期间冻结但 rebuild=0，
         # 画面一直冻到注入结束才自己好）。识破了却不修 = 白识破。
-        if _cam is not None and getattr(_cam, "is_capturing", False):
-            print("[capture] ★检测到 dxcam 处于 ring buffer 模式（不该发生）"
-                  "—— 重建采集器", flush=True)
-            _grab_none = 0
-            _pending_src = None
-            if not _rebuilding:
-                threading.Thread(target=_rebuild_capture,
-                                 args=("dxcam 被误切进 ring buffer 模式",),
-                                 daemon=True).start()
-            return None, True, 0.0, 0.0
-        f = _cam.grab()
+        # ⛔⛔ 取帧必须在 _cam_lock 内：重建线程会在锁内把 _cam 摘成 None，
+        #   拿到旧引用的 grab 与 release 并发 = 0xc0000005（见 _cam_lock 注释）。
+        with _cam_lock:
+            if _cam is None:
+                # 重建中的空窗期（或已降级）：不是错误，等下一圈
+                _pending_src = None
+                return None, True, 0.0, 0.0
+            if getattr(_cam, "is_capturing", False):
+                print("[capture] ★检测到 dxcam 处于 ring buffer 模式（不该发生）"
+                      "—— 重建采集器", flush=True)
+                _grab_none = 0
+                _pending_src = None
+                if not _rebuilding:
+                    threading.Thread(target=_rebuild_capture,
+                                     args=("dxcam 被误切进 ring buffer 模式",),
+                                     daemon=True).start()
+                return None, True, 0.0, 0.0
+            f = _cam.grab()
     except Exception as e:
         _grab_err += 1                  # 抓屏抛异常：/perf 可见，别再静默吞掉
         _pending_src = None             # ← 关键：不能让旧帧冒充新帧
@@ -1017,6 +1153,24 @@ def _grab_jpeg(want_full: bool = True):
     return buf.tobytes(), True, (tb - ta) * 1000, (tc - tb) * 1000
 
 
+def _drop_encoder(reason: str) -> None:
+    """销毁 H.264 编码器（**调用方必须已持有 _enc_lock**）。
+
+    ⛔ 相机一换就必须重建编码器：`H264Host.__init__` 从 `cam._device.device`
+      取的是**裸 COM 指针**存进 GPUColorConv，`release()` 之后继续 feed
+      就是访问已释放设备 → 0xc0000005（和采集竞态同一类死法）。
+    """
+    global _h264_enc
+    enc = _h264_enc
+    _h264_enc = None
+    if enc is not None:
+        try:
+            enc.close()
+        except Exception:
+            pass
+        print(f"[h264] 编码器已销毁（{reason}）", flush=True)
+
+
 def _h264_feed(src):
     """采集线程：把一帧 BGR 喂给 H.264 编码器，更新 _h264_latest 快照。
 
@@ -1037,23 +1191,29 @@ def _h264_feed(src):
     if _h264_fail_at and now - _h264_fail_at < 2.0:
         return
     try:
-        if _h264_enc is None:
-            with _lock:
-                sw, sh = _screen
-            # ⛔ 启动瞬间 _screen 可能是 0x0（dxcam 还没出帧）：拿 0 建
-            #    编码器必炸，还会把 _h264_err 写成噪音。等有真实尺寸。
-            if sw < 64 or sh < 64:
-                return
-            _h264_enc = _mfenc.H264Host(
-                _cam, sw, sh, fps=max(30, int(ARGS.active_fps or 30)))
-            _h264_err = ""
-            print(f"[h264] 编码器就绪：{_h264_enc.enc.name} / "
-                  f"{_h264_enc.note} {sw}x{sh}", flush=True)
-        if _h264_want_key:
-            print("[h264] 强制 IDR：重建编码器会话", flush=True)
-            _h264_enc.force_keyframe()
-            _h264_want_key = False
-        nal = _h264_enc.feed(src)
+        # ⛔ 建/用编码器必须与「重建线程销毁编码器」互斥（见 _enc_lock）。
+        #    加锁顺序 _enc_lock → _cam_lock，和 _rebuild_capture 一致。
+        with _enc_lock:
+            if _h264_enc is None:
+                with _lock:
+                    sw, sh = _screen
+                # ⛔ 启动瞬间 _screen 可能是 0x0（dxcam 还没出帧）：拿 0 建
+                #    编码器必炸，还会把 _h264_err 写成噪音。等有真实尺寸。
+                if sw < 64 or sh < 64:
+                    return
+                with _cam_lock:
+                    if _cam is None:
+                        return      # 重建中/已降级 GDI：没有 D3D 设备可挂
+                    _h264_enc = _mfenc.H264Host(
+                        _cam, sw, sh, fps=max(30, int(ARGS.active_fps or 30)))
+                _h264_err = ""
+                print(f"[h264] 编码器就绪：{_h264_enc.enc.name} / "
+                      f"{_h264_enc.note} {sw}x{sh}", flush=True)
+            if _h264_want_key:
+                print("[h264] 强制 IDR：重建编码器会话", flush=True)
+                _h264_enc.force_keyframe()
+                _h264_want_key = False
+            nal = _h264_enc.feed(src)
         if nal and _cwmf.is_idr(nal):
             print(f"[h264] 产出 IDR（{_h264_stats['n']} 帧后）", flush=True)
         if nal:
@@ -1118,6 +1278,7 @@ _none_mark0 = 0                 # 采集循环自己的 None 基准（判「屏�
 _grab_err = 0                   # grab() 抛异常的次数
 _rebuild_n = 0                  # 采集器重建次数
 _rebuilding = False             # 重建中（释放/新建可能很慢，别并发）
+_rebuild_started_at = 0.0       # 本次重建的开始时刻（看门狗判卡死用，见下方）
 NO_FRAME_SEC = 2.0              # dxgi 超过这么久没出帧 -> 重建采集器
 DEAD_SEC = 8.0                  # 重建若干次仍这么久没出帧 -> 降级 GDI
 
@@ -1148,6 +1309,9 @@ _enc_ema_ms = {"full": 5.0, "small": 3.0}   # 各类编码耗时 EMA（起值取
 RECOV_MAX_ATTEMPTS = 3
 RECOV_WINDOW_SEC = 10.0
 RECOV_MIN_INTERVAL_SEC = 2.0     # 两次重建的最小间隔（RustDesk FRAME_GRACE=2s）
+# ⛔ 重建线程超过这么久还没结束 = 卡死（dxcam.create/release 在 DXGI 半死时
+#    会永久阻塞）。宁可慢不能冻：直接作废它、降级 GDI。见 _abort_stuck_rebuild。
+REBUILD_HANG_SEC = float(os.environ.get("CW_REBUILD_HANG_SEC", "8") or 8)
 GDI_RETRY_SEC = 5.0              # 降级 GDI 后多久尝试捡回 DXGI（原 60s 太慢）
 
 # ⛔ 长连接/长传输的**沉默兜底**（2026-10-08 全面审核）。
@@ -1157,7 +1321,10 @@ GDI_RETRY_SEC = 5.0              # 降级 GDI 后多久尝试捡回 DXGI（原 6
 #    采集循环就一直按 60fps 白烧 CPU（用户体感"被控端变卡"）。
 #    取值只针对"真死了"：正常推帧/传文件都是毫秒级，10~60s 极度宽松。
 FILE_IDLE_SEC = 60.0             # 收文件时 60s 收不到一个字节 = 对端死了
-STREAM_IDLE_SEC = 10.0           # 推流写不出去 10s = 对端不读了
+# ⛔ 同一条判据两个用途：①推流写不出去 10s = 对端不读了；
+#    ②**一帧都写不出去的孤儿连接**也按这个窗口回收（见 _stream 的 last_io）。
+#    CW_STREAM_IDLE_SEC 仅供判据把窗口调小（tools/_t_agent_stream_leak.py）。
+STREAM_IDLE_SEC = float(os.environ.get("CW_STREAM_IDLE_SEC", "10") or 10)
 
 # 视频流静止心跳。⛔ 2026-10-08 用户报「太不稳定了」的真凶：
 #   采集循环「内容没变就不递增 seq」（省带宽，正确）+ 主控端
@@ -1479,16 +1646,71 @@ def _looks_changed(f) -> bool:
         return True
 
 
+def _abort_stuck_rebuild() -> None:
+    """重建线程卡死 → 作废它并强制降级 GDI（宁可慢，不能冻）。
+
+    ⛔⛔ 2026-12-04 实测根因：`dxcam.create()` / `release()` 在 DXGI 会话
+       半死（锁屏、显卡驱动重启、切换独占全屏）时会**永久阻塞**。
+       而 `_rebuild_capture` 跑在 daemon 线程里，`_rebuilding` 永远是 True
+       → 之后每次重建请求都被 `if _rebuilding: return` 挡掉 →
+       `_cam` 一直是 None → 采集永久不出帧：
+         · 所有客户端每 3s 断流重连（现象「画面一直在连接中」）
+         · 每断一次漏一个 handler 线程（它从不写 socket，写超时永不触发）
+         · 线程越堆越多，最后和重建竞态一起把进程打成 0xc0000005
+       GDI 慢 100 倍但**一定出帧**，且不碰 DXGI 会话。
+    """
+    global _rebuilding, _rebuild_started_at, _cam_epoch, _backend, _backend_note
+    global _cam, _last_frame_at
+    _cam_epoch += 1                   # 让那个卡死的线程醒来后无法再挂相机
+    _rebuilding = False
+    _rebuild_started_at = 0.0
+    # ⛔ 锁序 _enc_lock → _cam_lock：先销毁编码器（它持有相机设备的裸指针），
+    #    再摘相机。反过来就会留下悬空指针，下一帧 feed 直接 AV。
+    with _enc_lock:
+        _drop_encoder("重建卡死降级 GDI")
+        with _cam_lock:
+            dead = _cam
+            _cam = None
+    _backend = "gdi"
+    _backend_note = "GDI BitBlt（dxgi 重建卡死，已强制降级）"
+    _last_frame_at = time.time()
+    print(f"[capture] ★重建超过 {REBUILD_HANG_SEC:.0f}s 未完成 —— "
+          f"判定卡死，作废该线程并强制降级 GDI", flush=True)
+    if dead is not None:
+        # 释放本身也可能卡；扔进独立线程，绝不拖住采集循环
+        threading.Thread(target=_safe_release, args=(dead,), daemon=True).start()
+
+
+def _safe_release(obj) -> None:
+    try:
+        obj.release()
+    except Exception:
+        pass
+
+
 def _capture_loop() -> None:
     global _frame_jpeg, _screen, _frame_seq, _backend, _cam
     global _cap_tick, _cap_at, _last_frame_at, _src_frame, _pending_src
     global _grab_none, _none_mark0
+    # ⛔ 测试钩子（同 /fault 的思路：这类"采集整个不产帧"的故障极难自然复现，
+    #    没有钩子就只能等它真的坏）。开启后采集线程直接退出，_frame_jpeg 永远
+    #    是空 —— 正是「重建卡死」时的现场，用来验证流孤儿回收判据。
+    if os.environ.get("CW_TEST_NO_CAPTURE") == "1":
+        print("[capture] ★测试钩子：采集线程不启动（CW_TEST_NO_CAPTURE=1）",
+              flush=True)
+        return
     _backend = _init_backend()
     print(f"[capture] 采集后端：{_backend} —— {_backend_note}", flush=True)
     miss = 0
     _none_mark0 = _grab_none
     prev_t = 0.0
     while not _STOP.is_set():
+        # ⛔⛔ 重建卡死看门狗：dxcam.create()/release() 会永久阻塞在 daemon
+        #    线程里，`_rebuilding` 卡在 True 后所有重建请求都被挡掉 →
+        #    `_cam` 永远 None → 采集永久不出帧。超时即作废、降级 GDI。
+        if _rebuilding and _rebuild_started_at and \
+                time.time() - _rebuild_started_at > REBUILD_HANG_SEC:
+            _abort_stuck_rebuild()
         # 自适应帧率：3 秒内有输入 = 有人在操作 -> 高帧率；否则回到省带宽档。
         # 再取「控制窗口请求的帧率」的上限：只要在控制，就别掉回 8fps。
         # ⛔⛔ 2026-10-09 补第三态：**一个观众都没有时降到 2fps 保活探测**。
@@ -1675,10 +1897,12 @@ def _rebuild_capture(reason: str) -> None:
     """
     global _backend, _cam, _backend_note, _rebuild_n, _rebuilding
     global _recov_attempts, _recov_window_start, _last_frame_at, _probe_prev
-    global _screen, _last_rebuild_at
+    global _screen, _last_rebuild_at, _cam_epoch, _rebuild_started_at
     if _rebuilding:
         return
     _rebuilding = True
+    _rebuild_started_at = time.time()
+    epoch = _cam_epoch          # 记住本次重建的代次（看门狗可作废它）
     try:
         now = time.time()
         # ⛔⛔ 限流必须**最先**做（在这之前不能碰任何计数器）。
@@ -1705,7 +1929,15 @@ def _rebuild_capture(reason: str) -> None:
         # 恢复窗口刚起步时给它一个缓冲，避免"重建还没完成就再判死"的抖动
         _last_frame_at = time.time()
 
-        old = _cam
+        # ⛔⛔ 摘旧必须在锁内：等采集线程手上那次 grab 退出，
+        #   然后 _cam=None，之后任何人再进 _grab_jpeg 都只会看到 None。
+        #   出了锁再 release —— 这时已经不可能有人持有旧相机引用。
+        #   ⛔ 锁序 _enc_lock → _cam_lock：先销毁编码器再摘相机（见 _enc_lock）。
+        with _enc_lock:
+            _drop_encoder("采集器重建")
+            with _cam_lock:
+                old = _cam
+                _cam = None
         try:
             if old is not None:
                 if getattr(old, "is_capturing", False):
@@ -1713,7 +1945,6 @@ def _rebuild_capture(reason: str) -> None:
                 old.release()
         except Exception as e:
             print(f"[capture] 旧采集器释放失败（忽略）：{e}", flush=True)
-        _cam = None
 
         if ARGS.backend == "gdi":
             raise RuntimeError("已要求只用 GDI")
@@ -1739,7 +1970,20 @@ def _rebuild_capture(reason: str) -> None:
         if f is not None:
             with _lock:
                 _screen = (int(f.shape[1]), int(f.shape[0]))
-        _cam = cam
+        # ⛔ 挂新也在锁内，并**核对代次**：如果这中间看门狗已判定本次重建卡死、
+        #    把进程降级到 GDI，就丢弃这个新采集器 —— 否则它会把半死状态又挂回去。
+        with _cam_lock:
+            stale = epoch != _cam_epoch
+            if not stale:
+                _cam = cam
+        if stale:
+            try:
+                cam.release()
+            except Exception:
+                pass
+            print("[capture] 重建已完成但看门狗已降级 GDI，丢弃新采集器",
+                  flush=True)
+            return
         _probe_prev = None             # 新采集器的画面基准必须重学
         _backend = "dxgi"
         _backend_note = "DXGI Desktop Duplication（已自动重建恢复）"
@@ -1751,26 +1995,34 @@ def _rebuild_capture(reason: str) -> None:
         #    那种"检测到真恢复"的路径做。
         print(f"[capture] 采集器重建成功（{_screen[0]}x{_screen[1]}）", flush=True)
     except Exception as e:
+        with _enc_lock:
+            _drop_encoder("降级 GDI")
+            with _cam_lock:
+                dead = _cam
+                _cam = None
         try:
-            if _cam is not None:
-                _cam.release()
+            if dead is not None:
+                dead.release()
         except Exception:
             pass
-        _cam = None
         _backend = "gdi"
         _backend_note = f"GDI BitBlt（dxgi 失效已自动降级：{e}）"
         print(f"[capture] 已降级 GDI —— 画面会慢但不会停（{e}）", flush=True)
     finally:
         _rebuilding = False
+        _rebuild_started_at = 0.0
 
 
 def _try_upgrade_dxgi() -> None:
     """GDI 兜底期间定期把 dxgi 捡回来（解锁屏、退出全屏游戏之后）。"""
     global _backend, _cam, _backend_note, _probe_prev, _recov_attempts
     global _rebuilding, _screen, _recov_window_start, _last_rebuild_at
+    global _cam_epoch, _rebuild_started_at
     if _backend != "gdi" or ARGS.backend == "gdi" or _rebuilding:
         return
     _rebuilding = True                    # 防与 _rebuild_capture 并发建采集器
+    _rebuild_started_at = time.time()     # 与 _rebuild_capture 同一套卡死看门狗
+    epoch = _cam_epoch
     try:
         import dxcam
         cam = dxcam.create(output_idx=max(0, _mon_idx), output_color="BGR",
@@ -1793,7 +2045,20 @@ def _try_upgrade_dxgi() -> None:
         if f is not None:
             with _lock:
                 _screen = (int(f.shape[1]), int(f.shape[0]))
-        _cam, _backend = cam, "dxgi"
+        # ⛔ 与 _rebuild_capture 同样的锁序与代次核对（见 _enc_lock / _cam_epoch）
+        with _enc_lock:
+            _drop_encoder("切回 DXGI")
+            with _cam_lock:
+                stale = epoch != _cam_epoch
+                if not stale:
+                    _cam = cam
+                    _backend = "dxgi"
+        if stale:
+            try:
+                cam.release()
+            except Exception:
+                pass
+            return
         _probe_prev = None                # 新采集器必须重学画面基准
         _recov_attempts = 0               # 这里才是"确认恢复"，可以清零刹车
         _recov_window_start = time.time()
@@ -1805,6 +2070,7 @@ def _try_upgrade_dxgi() -> None:
         pass
     finally:
         _rebuilding = False
+        _rebuild_started_at = 0.0
 
 
 # 低分辨率副本缓存：墙上的格子只有巴掌大，却要为主控端付 10ms/帧的全额解码代价。
@@ -2902,10 +3168,32 @@ def _commit_mb() -> float:
     return -1.0
 
 
+def _threads() -> int:
+    """本进程 Python 线程数；取不到返回 -1。
+
+    ⛔ 2026-12-04 教训：keep-alive 空闲连接没有超时 → 对端静默消失时
+       Handler 线程永久卡在 readline()，每个漏掉的连接漏一个线程。
+       线程数一路涨到 listen backlog 占满 → 主控端彻底连不上，只能重启。
+       /status 暴露它，巡检脚本能**提前**发现泄漏，不用等用户报「又断了」。
+    ⛔⛔ 别用 Toolhelp 快照！第一版 `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)`
+       会遍历**全系统**所有线程（本机实测 3729 个）—— /status 是主控端
+       每 2s 轮询的高频端点，被这一下从 10ms 拖到 **300~680ms**（实测）。
+       TH32CS_SNAPTHREAD 的 pid 参数按 MSDN 必须为 0、不能按进程过滤。
+       ✅ 改用 `threading.active_count()`：零开销、纯 Python、frozen 安全，
+       而且泄漏的正是 socketserver 的 Python 线程，统计口径完全对得上。
+    """
+    try:
+        import threading
+        return threading.active_count()
+    except Exception:
+        return -1
+
+
 def status_dict() -> dict:
     """进程内状态快照（被控端 GUI 直接调用，等价于 GET /status）。"""
     now = time.time()
     _cmb = _commit_mb()
+    _th = _threads()
     p = _pad()
     if p is None:
         pad = {"available": False, "reason": (
@@ -2937,6 +3225,10 @@ def status_dict() -> dict:
         # 提交内存：>2048MB 视为异常（正常 Host 含 numpy/cv2/dxcam 约
         # 100~400MB，原画 60fps 也不该过 1GB）。泄漏时这个数单调上涨。
         "commit_mb": _cmb, "commit_warn": bool(_cmb > 2048.0),
+        # 线程数（**Python 线程口径**，见 _threads 文档）：正常 Host 约
+        # 15~30；keep-alive 连接泄漏时单调上涨。>200 = 明显异常，是
+        # 「长时间断连」的先行指标。
+        "threads": _th, "thread_warn": bool(_th > 200),
         "stream_clients": _n_cli, "stream_client_fps": _cli_fps,
         "stream_client_scales": _cli_scales,
         "name": device_name(), "host": socket.gethostname(),
@@ -3512,6 +3804,26 @@ def _open_loopback():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    # ⛔⛔ keep-alive 空闲超时（2026-12-04 修「长时间断连必须重启被控端」）
+    #   根因：HTTP/1.1 默认 keep-alive，BaseHTTPRequestHandler 的 timeout 默认
+    #   是 **None**（socket 永久阻塞）。对端"静默消失"（笔记本睡眠 / WiFi 断 /
+    #   路由 NAT 表过期）时不发 FIN/RST，Handler 线程就永久卡在 rfile.readline()
+    #   上 —— 一次网络抖动漏一个线程 + 一个 socket + 读缓冲。
+    #   长时间累积 → 线程数上百、GIL 争用、listen backlog(默认5)被占满 →
+    #   新连接 SYN 被丢 → 主控端连不上，**只有重启被控端**才能清掉僵尸线程。
+    #   加 30s 上限后，空闲连接最多 30s 就被回收（socket.timeout →
+    #   close_connection=True → 线程退出）。主控端 input.py::_post 有
+    #   「断了自动重连一次」，用户下次操作无感。
+    #   ⚠️ /stream 与文件传输会自行 settimeout 覆盖，不受本值影响。
+    #   ⚠️ CW_HTTP_IDLE_SEC 仅供判据把窗口调小（tools/_t_conn_leak.py），
+    #      生产不设即用 30s 默认；解析失败静默回落默认值。
+    try:
+        timeout = max(1.0, min(600.0, float(
+            __import__("os").environ.get("CW_HTTP_IDLE_SEC", "30") or 30)))
+    except (TypeError, ValueError):
+        timeout = 30
+
     # ⛔ Nagle 必须关：局域网实测输入 RTT 69.4ms（回环只有 4.6ms）——
     #    小 POST（/input）被 Nagle 扣住等 ACK，Windows 延迟 ACK 又要等
     #    40~70ms 才回，正好是这个数。RustDesk/mJPEG 服务全都关 Nagle。
@@ -3934,6 +4246,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         last = -1
         last_push = 0.0
+        # ⛔⛔ 孤儿连接自清（2026-12-04）：客户端 abort（QNetworkReply 重连时
+        #   就这动作）后不会发 FIN 过来，而这里**如果没有帧可发就一个字节都不写**
+        #   （推送 paced、心跳要求 data 非空）—— write() 不执行，写超时永不触发，
+        #   线程永远卡在 sleep/continue，`_stream_clients` 也不注销：
+        #     · 线程数一路涨（实测 916 开 / 642 关，漏 274 个）
+        #     · 每个孤儿都还登记着 fps=15，采集线程照旧 15fps 白烧
+        #   所以必须有「多久没成功写过」这条绝对判据，与帧率/心跳都无关。
+        last_io = time.time()
         # ⛔ 拥塞降档：带宽不够就沿梯子缩档（帧变小 → 同带宽跑更多帧），
         #    恢复了再升回去。用户实测 WiFi 下 4fps·1781KB/s 就是没退避的下场。
         eff = scale if 0 < scale <= 1 else 1.0
@@ -3941,10 +4261,12 @@ class Handler(BaseHTTPRequestHandler):
         st = {"slow": 0, "fast": 0}
 
         def _send(frame: bytes) -> float:
+            nonlocal last_io
             t0 = time.time()
             head = (f"--camerawall\r\nContent-Type: image/jpeg\r\n"
                     f"Content-Length: {len(frame)}\r\n\r\n").encode()
             self.wfile.write(head + frame + b"\r\n")
+            last_io = t0
             return (time.time() - t0) * 1000.0
 
         def _judge(nbytes: int, wms: float) -> None:
@@ -3998,6 +4320,11 @@ class Handler(BaseHTTPRequestHandler):
                     seq = _frame_seq
                     data = _frame_jpeg
                 now = time.time()
+                # ⛔ 孤儿连接自清（见 last_io 定义处）：超过写超时窗口一个字节
+                #    都没成功写过 = 对端早就走了，主动退出让 finally 注销。
+                if now - last_io > STREAM_IDLE_SEC:
+                    raise ConnectionAbortedError("stream idle: no write for "
+                                                 f"{now - last_io:.0f}s")
                 if seq == last:
                     # ⛔ 静止心跳：屏幕没变时 seq 不递增（省带宽的正确设计），
                     #    但不能让流彻底哑掉 —— 主控端 3s 没帧就断流重连。
@@ -4402,7 +4729,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         finally:
             try:
-                self.connection.settimeout(None)      # 别影响这条连接后续复用
+                # ⛔ 必须恢复到 Handler.timeout（30s），**不能设 None**。
+                #   设 None = 这条连接之后永久不超时 → 对端静默消失时
+                #   线程永远卡在 readline()，正是「长时间断连」的泄漏源之一。
+                self.connection.settimeout(self.timeout)
             except Exception:
                 pass
         # ⛔ 必须在写完后核对实际字节数。客户端中途断线时 read() 返回空，
@@ -4784,6 +5114,15 @@ class AgentHTTPServer(ThreadingHTTPServer):
     ⛔ 返回 False 时 socketserver 直接关连接、不给任何响应：白名单的语义是
        「不该让你知道这里有服务」，比回一个 403 更贴合。
     """
+
+    # ⛔⛔ 线程/backlog 加固（2026-12-04，同「长时间断连」事故）：
+    #   ① daemon_threads=True：进程退出时不再 join 每个 Handler 线程
+    #      （默认 False + block_on_close=True 会卡在 join 上，退出变慢）。
+    #   ② request_queue_size 默认只有 **5**（socketserver 的 listen backlog），
+    #      主控端多开 + 画面流 + 输入并发时，瞬时 SYN 一多就溢出丢包 →
+    #      表现为「偶发连不上」。提到 128，局域网内足够。
+    daemon_threads = True
+    request_queue_size = 128
 
     def verify_request(self, request, client_address):
         peer = (client_address or ("", 0))[0] if client_address else ""
