@@ -2006,9 +2006,15 @@ class CameraWallWindow(QMainWindow):
             #    加进屏幕墙，点进去 = 往自己机器注入键鼠。
             #    实测注入事件会被自己的 hook 抓到（tools/_selfloop_test.py），
             #    所以这条路径不只是"看着别扭"，是真能把两台机器打成死循环。
-            added = self._merge_hosts(dlg.selected_hosts(), skip_self=True)
-            if added:
-                self.statusBar().showMessage(f"已添加 {added} 台被控机", 5000)
+            # ⛔ honor_ignored=False：用户明确勾选 = 撤销「删掉就别再加回来」
+            #    （2026-12-05 现场：删掉 8803 → 重装 → 扫到 → 勾了添加不上）。
+            # ⛔ update_name=True：重装后机器名变了，手动勾选才有权改旧名，
+            #    自动扫描绝不做（会冲掉用户的别名）。
+            rep: dict = {}
+            self._merge_hosts(dlg.selected_hosts(), skip_self=True,
+                              honor_ignored=False, update_name=True,
+                              report=rep)
+            self._report_merge(rep)      # 含"为什么一台都没加"的说明
 
     def toggle_auto_scan(self, on: bool) -> None:
         self._view["autoScan"] = bool(on)
@@ -2043,12 +2049,32 @@ class CameraWallWindow(QMainWindow):
         # ⛔ 周期扫描没扫到新机器时**保持安静**：SCAN_PERIOD_SEC=15s 一轮，
         #    每轮都报"没有新机器"就是状态栏刷屏，用户反而看不见真正重要的提示。
 
-    def _merge_hosts(self, rows: list, skip_self: bool = False) -> int:
+    def _merge_hosts(self, rows: list, skip_self: bool = False,
+                     honor_ignored: bool = True,
+                     update_name: bool = False,
+                     report: Optional[dict] = None) -> int:
+        """把扫描结果合进被控机列表，返回**新增**台数。
+
+        honor_ignored=True：尊重「手动删掉就别再自动加回来」的忽略名单（周期扫描用）。
+        honor_ignored=False：用户刚在扫描对话框里**明确勾选**了它 —— 那就是撤销
+            忽略，必须加回来。⛔ 2026-12-05 现场：用户删掉 8803、重装被控端、
+            扫描又扫到、勾了却「添加不上」，因为被 ignoring 静默挡掉。
+        update_name=True：同 IP 同端口已在列表里时，用扫到的新名字更新旧名。
+            重装/刷机后机器名会变（HOST-EXAMPLE2 → HOST-EXAMPLE9），不更新就
+            永远显示旧名，用户以为「扫到了却加不上」。⛔ 自动扫描绝不传 True：
+            那会把用户自己起的别名（「客厅电脑」）冲掉。
+        report：可选，回填 {"added","dup","ignored","self","renamed","filled"}。
+            以前 added=0 就彻底静默，用户只能看到「点了没反应」。
+        """
+        report = report if report is not None else {}
+        report.update({"added": 0, "dup": 0, "ignored": 0, "self": 0,
+                       "renamed": 0, "filled": 0})
         if not rows:
             return 0
         have = {(str(h.get("ip", "")).strip(), int(h.get("port", 27610) or 27610))
                 for h in self.hosts}
         ignored = set(self._view.get("ignored", []) or [])
+        ignored0 = set(ignored)
         # ⛔ 两条独立的自我识别，缺一不可：
         #    1) scan.py 已经算好的 r["self"]（UDP/TCP 两条腿都标了）
         #    2) 现算的 local_ips()（覆盖「手动加进来」的 ip，不经过扫描）
@@ -2057,24 +2083,51 @@ class CameraWallWindow(QMainWindow):
         me = set(local_ips()) if skip_self else set()
         added = 0
         filled = 0            # 给已在列表里的旧条目补齐 MAC 的数量
+        renamed = 0           # 给已在列表里的旧条目更新名字的数量
         by_key = {(str(h.get("ip", "")).strip(),
                    int(h.get("port", 27610) or 27610)): h for h in self.hosts}
+        idx_by_key = {(str(h.get("ip", "")).strip(),
+                       int(h.get("port", 27610) or 27610)): i
+                      for i, h in enumerate(self.hosts)}
         for r in rows:
             ip = str(r.get("ip", "")).strip()
             if not ip:
                 continue
             port = int(r.get("port") or 27610)
+            key = (ip, port)
             if r.get("self") and skip_self:
+                report["self"] += 1
                 continue               # 扫描腿已确认这是本机
-            if (ip, port) in have or f"{ip}:{port}" in ignored or ip in me:
+            # ⛔ 自己绝不能被「撤销忽略」放进来：那等于往自己机器注入键鼠，
+            #    会被自己的 hook 抓到，两台机器打成死循环。走单独一条判断。
+            if ip in me:
+                report["self"] += 1
+                continue
+            if f"{ip}:{port}" in ignored:
+                if honor_ignored:
+                    report["ignored"] += 1
+                    continue
+                ignored.discard(f"{ip}:{port}")   # 明确勾选 = 撤销忽略
+            if key in have:
                 # ⛔ 已经认识这台，但 MAC 可能是空的（hosts.json 是旧版存的 /
                 #    手动添加的）→ 顺手补齐，否则它永远显示"无法唤醒"。
                 #    换 exe 只能阻止**新的**漏字段，老数据必须主动回填。
-                old = by_key.get((ip, port))
+                old = by_key.get(key)
                 if old is not None and not str(old.get("mac") or "").strip() \
                         and str(r.get("mac") or "").strip():
                     old["mac"] = str(r.get("mac")).strip()
                     filled += 1
+                # 名字更新（只在用户手动勾选时；自动扫描保护用户起的别名）
+                if update_name and old is not None:
+                    want = str(r.get("name") or "").strip()
+                    cur = str(old.get("name") or "").strip()
+                    if want and want != cur and want != ip:
+                        taken = self._existing_names(
+                            exclude_idx=idx_by_key.get(key, -1))
+                        if self._name_key(want) not in taken:
+                            old["name"] = want
+                            renamed += 1
+                report["dup"] += 1
                 continue               # 别把自己当被控机：接管自己 = 注入自我循环
             # ⛔⛔ 2026-10-07 自动扫描也必须去重：扫回来的 name 是机器名，
             #    同名机器（克隆镜像 /批量部署）非常常见。放任重名会让
@@ -2097,10 +2150,57 @@ class CameraWallWindow(QMainWindow):
                                "mac": str(r.get("mac") or "").strip()})
             have.add((ip, port))
             added += 1
-        if added or filled:
+        report.update({"added": added, "filled": filled, "renamed": renamed})
+        if ignored != ignored0:      # 撤销过忽略要落盘，否则下轮又当它是被删的
+            self._view["ignored"] = sorted(ignored)
+            save_view(self._view)
+        if added or filled or renamed:
             self._save_hosts()
             self.reload_cams()
         return added
+
+    def _report_merge(self, rep: dict) -> None:
+        """「添加选中」必须说出结果 —— 以前 added=0 就彻底静默。
+
+        ⛔ 静默是这次现场的第二个坑：用户点了没反应，既不知道是"已在列表"
+           还是"被忽略名单挡了"还是"被当成主控机自己"，只能反复重试。
+        """
+        added = int(rep.get("added", 0) or 0)
+        renamed = int(rep.get("renamed", 0) or 0)
+        filled = int(rep.get("filled", 0) or 0)
+        dup = int(rep.get("dup", 0) or 0)
+        ign = int(rep.get("ignored", 0) or 0)
+        me = int(rep.get("self", 0) or 0)
+        if added or renamed or filled:
+            bits = []
+            if added:
+                bits.append(f"新增 {added} 台")
+            if renamed:
+                bits.append(f"更新名字 {renamed} 台")
+            if filled:
+                bits.append(f"补全 MAC {filled} 台")
+            msg = "已添加：" + "、".join(bits)
+            # ⛔ 只说"补全 MAC"仍然会让用户以为"机器没加上"：必须点明
+            #    "另外这几台本来就在墙上"，否则他还是在反复重试同一个动作。
+            # ⛔ 要减掉 renamed：被改名的那台本身就计入 dup，不去掉会变成
+            #    "更新名字 1 台（另有 1 台本来就在墙上）"——明明是同一台，
+            #    用户读起来自相矛盾。
+            rest = max(0, dup - renamed)
+            if rest:
+                msg += f"（另有 {rest} 台本来就在墙上，未重复添加）"
+            self.statusBar().showMessage(msg, 9000)
+            return
+        if not (dup or ign or me):
+            self.statusBar().showMessage("没有选中任何机器（勾第一列再点添加）", 6000)
+            return
+        why = []
+        if dup:
+            why.append(f"{dup} 台已经在墙上（IP 和端口都一样）")
+        if me:
+            why.append(f"{me} 台是主控机自己（接管自己会让键鼠回环，已跳过）")
+        if ign:
+            why.append(f"{ign} 台在忽略名单里（手动扫描本应恢复，若是自动扫描请手动勾一次）")
+        self.statusBar().showMessage("没有新增：" + "；".join(why), 12000)
 
     def _forget(self, host: dict) -> None:
         """手动删掉的机器记进 ignored，免得下次自动扫描又加回来。"""

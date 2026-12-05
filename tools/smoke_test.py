@@ -1282,6 +1282,31 @@ except Exception as _e:
     check("★ 多主控判据套件", False, str(_e))
 
 # ============================================================
+# ★ 扫描「添加选中」合入逻辑（2026-12-05）：
+#   用户现场：「删掉主控端的 8803，重装 8803，扫描也扫上了，但是添加不上」。
+#   取证：hosts 里是 HOST-EXAMPLE2@192.168.1.111，扫到的是
+#   HOST-EXAMPLE9@192.168.1.111 —— 同 ip:port、名字不同（重装后机器名变了）。
+#   _merge_hosts 只按 (ip,port) 判重，命中就 continue：既不更新名字，
+#   也不给任何提示 → 「点了没反应」。
+#   判据 A 名字更新（含"保护用户别名"的反向条件）/ B 结果必须说清楚 /
+#        C 手动勾选可撤销忽略名单 / D 主控机自己永远不加。
+#   ⛔ 反向验证：把 update_name 分支关掉 → A1/A1b 立刻 FAIL。
+# ============================================================
+try:
+    import subprocess as _sp7m
+    _t7m = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_merge_hosts.py")
+    _r7m = _sp7m.run([sys.executable, _t7m], capture_output=True, text=True,
+                     timeout=180, env=_child_env())
+    check("★ 扫描添加（重装后改名·撤销忽略·结果不再静默）",
+          _r7m.returncode == 0,
+          (_r7m.stdout or "").strip().splitlines()[-1] if _r7m.stdout else "")
+    check("★ 扫描添加判据脚本 stderr 必须干净",
+          not (_r7m.stderr or "").strip(), (_r7m.stderr or "")[:200])
+except Exception as _e:
+    check("★ 扫描添加判据套件", False, str(_e))
+
+# ============================================================
 # ★ 宏编辑 / 热键 / 录制最小化（2026-10-29）：load_meta 往返、
 #   bind_hotkeys 可重入（重绑不叠挂、空串真解绑）、录制过滤热键键、
 #   agent.set_macro_hotkeys、面板双列/最小化/恢复/热键框、
