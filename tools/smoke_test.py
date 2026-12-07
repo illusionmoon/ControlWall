@@ -1334,6 +1334,36 @@ except Exception as _e:
     check("★ 手机网页判据套件", False, str(_e))
 
 # ============================================================
+# ★ WiFi 抖动韧性（2026-12-07）：用户报「无线网非常容易中断重连，
+#   连 UU 在同样环境都没问题；很多时候直连有线都卡顿」。
+#   根因不是信号：① 全尺寸 144KB×30fps=34.6Mbps/控制窗，WiFi/百兆顶不住；
+#   ② 饱和→TCP 背压→write 阻塞→主控端 3s 收不到帧→判"对端冻住"→断流；
+#   ③ 重连 5→10→15s 退避 且服务端从满档重新灌 → 必然再爆再断（死循环）。
+#   判据 A 静态：每条修复都指到具体那一行（STALL 8s / 快速重连 / 写超时 20s /
+#                last_io 记写完 / 两条流都关 Nagle / 链路记忆 / 吞吐判据 /
+#                冷启动 0.67 / 判据关闭语义 / 合成帧源默认关）。
+#        B 客户端：真调 _retry_delay_ms —— 没连过 5s、抖动 300ms、连败转保守。
+#        C 真 agent：慢读压到低档 → 断开 → 新连接**初始档就是那一档**
+#          （不从 1.0 重新灌，这是"不再反复断"的核心）。
+#   ⛔ 反向验证：_scale_memo_get 返回 0.0 → C3 FAIL（新连接变回 1.0）；
+#                STALL_SEC 改回 3.0 → A1 FAIL。
+#   降档/升档闭环另见 tools/_congestion_ladder_test.py（11 项，含"从 0.5 升回 1.0"）。
+# ============================================================
+try:
+    import subprocess as _sp9w
+    _t9w = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_wifi_resilience.py")
+    _r9w = _sp9w.run([sys.executable, _t9w], capture_output=True, text=True,
+                     timeout=360, env=_child_env())
+    check("★ WiFi 抖动韧性（少断·快重连·重连不重新灌满）",
+          _r9w.returncode == 0,
+          (_r9w.stdout or "").strip().splitlines()[-1] if _r9w.stdout else "")
+    check("★ WiFi 韧性判据脚本 stderr 必须干净",
+          not (_r9w.stderr or "").strip(), (_r9w.stderr or "")[:200])
+except Exception as _e:
+    check("★ WiFi 韧性判据套件", False, str(_e))
+
+# ============================================================
 # ★ 宏编辑 / 热键 / 录制最小化（2026-10-29）：load_meta 往返、
 #   bind_hotkeys 可重入（重绑不叠挂、空串真解绑）、录制过滤热键键、
 #   agent.set_macro_hotkeys、面板双列/最小化/恢复/热键框、

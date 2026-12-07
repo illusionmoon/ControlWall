@@ -20,6 +20,8 @@
 """
 import hashlib
 import json
+import os
+import re
 import socket
 import subprocess
 import sys
@@ -30,8 +32,26 @@ PY = "./.venv/Scripts/python.exe"
 PORT = 27615                       # 避开真被控端（27610）+ 发现口 27611
 BASE = f"http://127.0.0.1:{PORT}"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-STALL_SEC = 3.0                    # 必须与 gui/view.py 的 STALL_SEC 一致
-WINDOW = 7.0                       # 注入观测窗（注入 6s + 1s 余量）
+
+
+def _const(name: str, path: str) -> float:
+    """从源码读常量真值，不在这里抄一份。
+
+    ⛔ 2026-12-07 踩过：本文件把 STALL_SEC 写死 3.0，而 gui/view.py 因为
+       "WiFi 抖动误判"把它改成了 8.0 —— 判据还在按 3.0 判，等于在测一个
+       早已不存在的设计。抄常量就是第二个真相，早晚会不同步。
+    """
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), path), encoding="utf-8").read()
+    m = re.search(rf"^{name}\s*=\s*([0-9.]+)", src, re.M)
+    if not m:
+        raise SystemExit(f"读不到 {path} 里的 {name}")
+    return float(m.group(1))
+
+
+STALL_SEC = _const("STALL_SEC", "gui/view.py")
+KEEPALIVE_SEC = _const("STREAM_KEEPALIVE_SEC", "agent/agent.py")
+WINDOW = KEEPALIVE_SEC * 3 + 1     # 注入观测窗（覆盖 3 个心跳周期 + 1s 余量）
 
 PASS, FAIL = [], []
 

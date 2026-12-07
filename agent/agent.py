@@ -1058,6 +1058,23 @@ def _grab_jpeg(want_full: bool = True):
         except Exception:
             pass
         return None, True, 0.0, 0.0           # 编不出来就交给 GDI 路径出黑图
+    if SYNTH_FRAMES and cv2 is not None and _np is not None:
+        # ⛔ 判据专用（CW_SYNTH_FRAMES=1，生产绝不设）：产出**每次都不一样**的
+        #    噪声帧。真实桌面上"屏幕有没有在动"决定了判据能不能被触发（静止
+        #    时 _frame_seq 不递增），这是环境依赖 —— 合成帧把这件事变成确定的。
+        #    噪声图压出来约 130~200KB@1080p q85，和真实复杂桌面同量级，
+        #    带宽压力是真实的（不是靠塞小图"测过"）。
+        try:
+            sw, sh = _screen
+            f = _np.random.randint(0, 256,
+                                   (sh or 720, sw or 1280, 3), _np.uint8)
+            ok, buf = cv2.imencode(
+                ".jpg", f, [int(cv2.IMWRITE_JPEG_QUALITY), int(ARGS.quality)])
+            if ok:
+                return buf.tobytes(), True, 0.0, 0.0
+        except Exception:
+            traceback.print_exc()
+        return None, True, 0.0, 0.0
     if not (_backend == "dxgi" and cv2 is not None and _np is not None):
         return None, False, 0.0, 0.0
     ta = time.time()
@@ -1321,10 +1338,18 @@ GDI_RETRY_SEC = 5.0              # 降级 GDI 后多久尝试捡回 DXGI（原 6
 #    采集循环就一直按 60fps 白烧 CPU（用户体感"被控端变卡"）。
 #    取值只针对"真死了"：正常推帧/传文件都是毫秒级，10~60s 极度宽松。
 FILE_IDLE_SEC = 60.0             # 收文件时 60s 收不到一个字节 = 对端死了
-# ⛔ 同一条判据两个用途：①推流写不出去 10s = 对端不读了；
+# ⛔ 同一条判据两个用途：①推流写不出去 N 秒 = 对端不读了；
 #    ②**一帧都写不出去的孤儿连接**也按这个窗口回收（见 _stream 的 last_io）。
 #    CW_STREAM_IDLE_SEC 仅供判据把窗口调小（tools/_t_agent_stream_leak.py）。
-STREAM_IDLE_SEC = float(os.environ.get("CW_STREAM_IDLE_SEC", "10") or 10)
+#
+# ⛔⛔ 2026-12-07 用户报「无线网非常容易中断重连」。原来 10s 太短了：
+#    WiFi 丢包后 TCP 会指数退避重传（RTO 1→2→4→8s…），一次稍重的抖动就能让
+#    一次 write() 阻塞超过 10s —— 于是**服务端主动断流**，而链路其实马上就好。
+#    用户看到的就是"断流重连"，每次黑 5 秒。
+#    20s 的依据：① Windows 默认 TCP 重传能撑到这个量级，是"网络暂时不可达"
+#    的合理容忍；② 孤儿连接多活 10s 的代价只是采集线程多跑 10s（很小），
+#    而"把一次抖动变成断流"的代价是用户直接不可用 —— 权衡明显偏前者。
+STREAM_IDLE_SEC = float(os.environ.get("CW_STREAM_IDLE_SEC", "20") or 20)
 
 # 视频流静止心跳。⛔ 2026-10-08 用户报「太不稳定了」的真凶：
 #   采集循环「内容没变就不递增 seq」（省带宽，正确）+ 主控端
@@ -1342,8 +1367,70 @@ STREAM_KEEPALIVE_SEC = 2.0
 #    4fps·1781KB/s —— 全尺寸 541KB×60fps 要 213Mbps，WiFi 给不动，
 #    TCP 背压把 fps 压死。梯子降档后每帧变小，同样的带宽能跑更多帧。
 SCALE_LADDER = (1.0, 0.8, 0.67, 0.5, 0.35, 0.25)
-# 环境变量可覆盖（测试要加速升降档节拍；运维按链路质量微调）
-STREAM_SLOW_MBPS = float(os.environ.get("CW_STREAM_SLOW_MBPS", "2.5"))
+
+# ⛔⛔ 2026-12-07 重写拥塞判据：**用吞吐，不用写耗时**。
+#    旧判据看单次 write() 花了多久。它有个致命漏洞：一帧比 SNDBUF 小时
+#    write 立刻返回（数据还在本机缓冲里，根本没上链路），于是被判"快"→ 升档
+#    → 帧变大 → 真阻塞 → 判"慢"→ 降档 → 帧又变小 → 又判"快"……
+#    实测这是 1 秒级的吞吐振荡，用户看到的就是"忽快忽慢地卡"。
+#    新判据只看一个事实：**这个窗口内实际发出去多少帧**。发不出去就降，
+#    跟缓冲区多大、write 返回多快都无关 —— 这是唯一骗不了的信号。
+STREAM_SLOW_MBPS = float(os.environ.get("CW_STREAM_SLOW_MBPS", "2.5"))  # <=0 = 关闭
+STREAM_JUDGE_WINDOW = float(os.environ.get("CW_STREAM_JUDGE_WINDOW", "1.0"))
+STREAM_DOWN_RATIO = float(os.environ.get("CW_STREAM_DOWN_RATIO", "0.60"))  # <60% 目标帧率 → 降
+STREAM_UP_RATIO = float(os.environ.get("CW_STREAM_UP_RATIO", "0.95"))      # >=95% 才算"跟得上"
+STREAM_UP_WINDOWS = int(os.environ.get("CW_STREAM_UP_WINDOWS", "3"))        # 连续 3 个窗口才升
+STREAM_DOWN_COOLDOWN = float(os.environ.get("CW_STREAM_DOWN_COOLDOWN", "2.0"))
+# 首次连接（没有链路记忆）从这一档起步：别一上来就把链路灌满。
+# 1.0 档 144KB×30fps ≈ 34Mbps，2.4G WiFi 一到就爆；0.67 ≈ 16Mbps 能扛，
+# 链路好则 2~3 秒升满（等价于 TCP slow start，代价是开头一秒稍糊）。
+COLD_START_SCALE = float(os.environ.get("CW_COLD_START_SCALE", "0.67"))
+
+# ⛔ 仅供判据：产出**每次都不一样**的合成噪声帧（见 _grab_jpeg）。
+#    为什么需要：真实桌面上判据能不能被触发，取决于"屏幕此刻恰好有没有在动"
+#    （静止时 _frame_seq 不递增，降档判据压根不跑）—— 这是环境依赖，不是判据。
+#    合成帧让"有画面在流动"变成确定的、可复现的，且噪声图压出来约 130~200KB
+#    （1080p q85），带宽压力和真实复杂桌面基本一致。
+#    ⛔ 生产绝不设（只有 tools/_congestion_ladder_test.py 设 CW_SYNTH_FRAMES=1）。
+SYNTH_FRAMES = os.environ.get("CW_SYNTH_FRAMES", "") not in ("", "0")
+
+# ⛔ 跨连接链路记忆（(peer, 请求档) → 上次稳定档）。这是"反复中断"的**真正解药**：
+#    每次断流重连原本都从客户端请求的最高档重新灌 → 必然再灌爆 → 再断，
+#    无限循环。记住上次能跑的档，重连直接从那一档起，循环就断了。
+#    TTL 120s：链路能力变化（换位置/换路由器）后旧结论该作废，别永久锁死。
+#    键含 scale0：控制窗(1.0) 的降档结论不能污染墙格子(0.5)，两者带宽需求差 10 倍。
+SCALE_MEMO_TTL = float(os.environ.get("CW_SCALE_MEMO_TTL", "120"))
+_scale_memo: dict = {}
+_scale_memo_lock = threading.Lock()
+
+
+def _scale_memo_get(peer: str, scale0: float) -> float:
+    """上次这台机器在这个请求档上稳定跑到的档位；没有/过期 = 0.0（未知）。"""
+    p = str(peer or "").strip()
+    if not p:
+        return 0.0
+    k = (p, round(float(scale0), 2))
+    with _scale_memo_lock:
+        v = _scale_memo.get(k)
+        if not v:
+            return 0.0
+        s, t = v
+        if time.time() - t > SCALE_MEMO_TTL:
+            _scale_memo.pop(k, None)
+            return 0.0
+        return float(s)
+
+
+def _scale_memo_set(peer: str, scale0: float, s: float) -> None:
+    p = str(peer or "").strip()
+    if not p:
+        return                      # 拿不到对端地址就不记（避免污染所有连接）
+    k = (p, round(float(scale0), 2))
+    with _scale_memo_lock:
+        _scale_memo[k] = (float(s), time.time())
+
+
+# 旧判据的常量保留（有外部判据/运维脚本引用），新判据不再使用它们。
 STREAM_FAST_MBPS = float(os.environ.get("CW_STREAM_FAST_MBPS", "8.0"))
 STREAM_SLOW_WRITES = int(os.environ.get("CW_STREAM_SLOW_WRITES", "3"))
 STREAM_FAST_WRITES = int(os.environ.get("CW_STREAM_FAST_WRITES", "12"))
@@ -4421,11 +4508,31 @@ class Handler(BaseHTTPRequestHandler):
         #     · 每个孤儿都还登记着 fps=15，采集线程照旧 15fps 白烧
         #   所以必须有「多久没成功写过」这条绝对判据，与帧率/心跳都无关。
         last_io = time.time()
-        # ⛔ 拥塞降档：带宽不够就沿梯子缩档（帧变小 → 同带宽跑更多帧），
-        #    恢复了再升回去。用户实测 WiFi 下 4fps·1781KB/s 就是没退避的下场。
+        # ⛔ 拥塞降档（判据说明见 SCALE_LADDER 上方 2026-12-07 那段）：
+        #    带宽不够就沿梯子缩档（帧变小 → 同带宽跑更多帧），够用再升回去。
         eff = scale if 0 < scale <= 1 else 1.0
         scale0 = eff                    # 客户端原始请求档 = 升档上限
-        st = {"slow": 0, "fast": 0}
+        # ⛔ 断流重连别又从满档灌：先看这台机器在这个请求档上上次稳定在哪。
+        #    没有记忆 = 首次连接 → 从 0.67 起（slow start），别一上来灌满。
+        if STREAM_SLOW_MBPS <= 0:
+            eff = scale0            # 判据关闭 = 完全不干预（与旧行为一致）
+        else:
+            _memo = _scale_memo_get(peer, scale0)
+            eff = min(scale0, max(_memo, SCALE_LADDER[-1])) if _memo > 0 \
+                else min(scale0, COLD_START_SCALE)
+        if eff != scale0:
+            # 采集线程按这个档预编码小图。⛔ 不同步的话它只编 scale0 那一档，
+            # 我们每帧都取不到缓存 → 每帧都现场缩放编码（白烧 CPU）。
+            with _stream_lock:
+                _c0 = _stream_clients.get(key)
+                if _c0 is not None:
+                    _c0["scale"] = eff
+        cs = {"n": 0, "t0": time.time(), "good": 0, "cool": 0.0, "seq0": 0}
+        with _lock:
+            cs["seq0"] = _frame_seq
+        # 目标帧率：客户端要的，但受采集侧实际能力约束（采集 30fps 时请求 60
+        # 是永远达不到的，按 60 判"慢"会一路降到最低档 —— 必须取 min）。
+        _tgt_fps = (1.0 / push_interval) if push_interval > 0 else float(ARGS.fps or 10)
 
         def _send(frame: bytes) -> float:
             nonlocal last_io
@@ -4433,51 +4540,79 @@ class Handler(BaseHTTPRequestHandler):
             head = (f"--camerawall\r\nContent-Type: image/jpeg\r\n"
                     f"Content-Length: {len(frame)}\r\n\r\n").encode()
             self.wfile.write(head + frame + b"\r\n")
-            last_io = t0
-            return (time.time() - t0) * 1000.0
+            # ⛔ 记**写完**的时刻，不是写之前：一次抖动的 write 可能阻塞十几秒，
+            #    记成 t0 会让「多久没成功写过」提前触发 —— 把一次正常的 TCP
+            #    重传判成孤儿连接，等于自己制造断流。
+            last_io = time.time()
+            return (last_io - t0) * 1000.0
 
-        def _judge(nbytes: int, wms: float) -> None:
-            """按写入吞吐打分：连续慢写降一档，连续快写升一档（≤scale0）。
+        def _judge(nbytes: int, wms: float = 0.0) -> None:
+            """每个窗口结算：**实际发出去多少帧** vs 目标帧率 → 降/升档。
 
-            判据是**实测写耗时 vs 字节数**（不是猜带宽）：
-            写 N 字节花的时间超过 N/(2.5MB/s) = 对端链路低于 20Mbps；
-            快于 N/(8MB/s) = 高于 64Mbps，有升档余量。
+            ⛔ 为什么不用 wms（写耗时）：一帧比发送缓冲小时 write() 立即返回
+               （数据还在本机内存里，一个字节都没上链路），wms≈0 → 被判"链路
+               很快" → 升档 → 帧变大 → 真阻塞 → 又判"慢" → 降档。实测这是
+               1 秒级的吞吐振荡，用户看到的就是"忽快忽慢地卡"。
+               只有"窗口内真发出去几帧"骗不了：write 阻塞时它自然上不去。
             """
-            if STREAM_SLOW_MBPS <= 0:
-                return     # ⛔ 判据显式关闭（回退自证/运维开关）。
-                           # 以前想用 1e9 当"无限大"关掉它 —— 不行：60ms
-                           # 地板仍会触发，"关了还降档"，开关就是坏的。
-            slow_ms = max(60.0, nbytes / (STREAM_SLOW_MBPS * 1e6) * 1000.0)
-            fast_ms = max(15.0, nbytes / (STREAM_FAST_MBPS * 1e6) * 1000.0)
-            if wms > slow_ms:
-                st["slow"] += 1
-                st["fast"] = 0
-            elif wms < fast_ms:
-                st["fast"] += 1
-                st["slow"] = 0
-            else:
-                st["slow"] = 0
-                st["fast"] = 0
             nonlocal eff
-            if st["slow"] >= STREAM_SLOW_WRITES and eff > SCALE_LADDER[-1]:
-                st["slow"] = 0
-                st["fast"] = 0
-                eff = _ladder_next(eff, down=True, cap=scale0)
-                with _stream_lock:
-                    c = _stream_clients.get(key)
-                    if c is not None:
-                        c["scale"] = eff   # 采集线程下一圈预编码新档
-            elif st["fast"] >= STREAM_FAST_WRITES and eff < scale0 - 0.01:
-                st["fast"] = 0
-                eff = _ladder_next(eff, down=False, cap=scale0)
-                with _stream_lock:
-                    c = _stream_clients.get(key)
-                    if c is not None:
-                        c["scale"] = eff
+            if STREAM_SLOW_MBPS <= 0:
+                return                     # 显式关闭（运维开关 / 判据回退自证）
+            cs["n"] += 1
+            now2 = time.time()
+            dt = now2 - cs["t0"]
+            if dt < STREAM_JUDGE_WINDOW:
+                return
+            fps_now = cs["n"] / dt
+            with _lock:
+                seq_now = _frame_seq
+            seq_rate = (seq_now - cs["seq0"]) / dt     # 采集侧实际出帧率
+            cs["n"] = 0
+            cs["t0"] = now2
+            cs["seq0"] = seq_now
+            # 静止桌面：seq 不增（只有 2s 心跳），没有带宽压力 —— 别拿心跳判慢
+            if seq_rate < 2.0:
+                cs["good"] = 0
+                return
+            ratio = fps_now / min(_tgt_fps, max(2.0, seq_rate))
+            if ratio < STREAM_DOWN_RATIO and eff > SCALE_LADDER[-1]:
+                cs["good"] = 0
+                nxt = _ladder_next(eff, down=True, cap=scale0)
+                if nxt < eff:
+                    eff = nxt
+                    cs["cool"] = now2 + STREAM_DOWN_COOLDOWN
+                    _scale_memo_set(peer, scale0, eff)   # 记住：这档才跑得动
+                    with _stream_lock:
+                        c = _stream_clients.get(key)
+                        if c is not None:
+                            c["scale"] = eff   # 采集线程下一圈预编码新档
+            elif (ratio >= STREAM_UP_RATIO and now2 >= cs["cool"]
+                  and eff < scale0 - 0.01):
+                cs["good"] += 1
+                if cs["good"] >= STREAM_UP_WINDOWS:
+                    cs["good"] = 0
+                    nxt = _ladder_next(eff, down=False, cap=scale0)
+                    if nxt > eff:
+                        eff = nxt
+                        _scale_memo_set(peer, scale0, eff)  # 这档能跑，重连直接来
+                        with _stream_lock:
+                            c = _stream_clients.get(key)
+                            if c is not None:
+                                c["scale"] = eff
+            else:
+                cs["good"] = 0
         try:
             # ⛔ 沉默兜底：主控端休眠/断网但没发 FIN 时，write() 会永久阻塞 ——
             #    这个线程不走 finally，_stream_clients 不注销，采集循环就一直
             #    按这个客户端请求的 60fps 白烧 CPU。设写超时让它能被回收。
+            # ⛔ Nagle 在 MJPEG 上是纯亏：每帧 head+frame 一次 write 会被拆成上
+            #    百个 MSS 包，Nagle 要等 ACK 才放下一批小包 —— 无线高 RTT 下
+            #    每帧白多一个 RTT。输入通道（gui/input.py）早就关了，这里一直漏了。
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP,
+                                           socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             try:
                 self.connection.settimeout(STREAM_IDLE_SEC)
             except Exception:
@@ -4640,6 +4775,12 @@ class Handler(BaseHTTPRequestHandler):
             #    不发 FIN）时 wfile.write() 会永久阻塞 → finally 永不执行 →
             #    僵尸线程 + _h264_clients/_stream_clients/_stream_conns
             #    三项常驻，采集线程还按这个客户端的 fps 白烧。
+            try:
+                # ⛔ 同 _stream：Nagle 会让每帧多等一个 RTT，无线下是白加的延迟
+                self.connection.setsockopt(socket.IPPROTO_TCP,
+                                           socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
             try:
                 self.connection.settimeout(STREAM_IDLE_SEC)
             except Exception:

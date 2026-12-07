@@ -26,7 +26,22 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WANT_BUILD = "20261206-1146"        # 打包脚本生成的那个 BUILD_ID
+
+
+def _want_build() -> str:
+    """期望的 BUILD_ID 从 version.py 读，不在这里写死。
+
+    ⛔ 2026-12-07 踩过：这里原来写死 "20261206-1146"，于是**每打一次包这条
+       判据就失败一次** —— 判据没坏，是真相有两份。version.py 是打包脚本
+       生成的唯一真相，判据必须读它，否则每次交付都要顺手改判据。
+    """
+    import re as _re
+    src = (ROOT / "version.py").read_text(encoding="utf-8")
+    m = _re.search(r'^BUILD_ID\s*=\s*"([^"]+)"', src, _re.M)
+    return m.group(1) if m else ""
+
+
+WANT_BUILD = _want_build()
 JPEG_SOI = b"\xff\xd8"
 
 

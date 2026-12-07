@@ -143,7 +143,26 @@ SCALE_STEPS = (0.25, 0.35, 0.5, 0.67, 0.8, 1.0)
 # 超过这么久没收到新帧 = 对端采集侧冻住了（DXGI 失效等）。
 # ⛔ 缺了这条：画面会永远停在最后一帧，状态灯却还是绿的，
 #    用户只能对着一个"活着其实已经死了"的窗口 —— 就是用户报的"画面卡住"。
-STALL_SEC = 3.0
+#
+# ⛔⛔ 2026-12-07 用户报「无线网非常容易中断重连，UU 在同样环境都没问题」。
+#    原来 3.0s 是照「被控端静止心跳 2s」的 1.5 倍定的 —— 在有线回环上半点
+#    余量都够，但在 WiFi 上就是灾难：一次正常的射频抖动/漫游/重传就能吃掉
+#    3 秒，于是**每一次抖动都被判成"对端冻住了"→ 主动断流 → 重连**。
+#    用户看到的就是"反复中断重连"，而链路其实根本没死。
+#    8.0s 的依据：① 真死（DXGI 崩/进程退出）8 秒必然能发现，用户完全可接受；
+#    ② 静止心跳 2s，8s = 4 个心跳周期，连续丢 4 个才判死，抗抖动；
+#    ③ 必须 > 服务端 STREAM_KEEPALIVE_SEC(2s) 的 3 倍以上（留 2 个周期余量）。
+#    ⛔ 改这个值必须同步 tools/_stream_keepalive_test.py（它从本模块读真值）。
+STALL_SEC = 8.0
+
+# ⛔ 曾连上过之后的快速重连间隔。链路是活的、断多半是抖动 → 尽快接回去。
+#    原来的退避（5→10→15s）本意是防"对死地址疯狂重连"，但它把**抖动**
+#    也一起惩罚了：断一次黑 5.4 秒，用户体感就是"网络很差"。
+#    实测 UU/ToDesk 这类是几百毫秒内重连（它们压根不掉连接，但我们至少要接近）。
+#    仍然保留退避：连续失败 4 次说明对方可能真没了，再退回保守节奏。
+FAST_RETRY_MS = 300
+FAST_RETRY_MAX_MS = 2500          # 快速档的封顶（约 2.5s）
+FAST_RETRY_TRIES = 4              # 快速重试几次后就当"真死了"，转保守退避
 
 # ⛔⛔ 握手超时（2026-10-09）：连上之后多久还没拿到**首帧**就算死连接。
 #    场景：TUN / 系统代理劫持时 TCP 三次握手**成功**（gvisor 先 accept 再代理），
@@ -156,6 +175,8 @@ CONNECT_TIMEOUT_SEC = 8.0
 
 # 重连退避：失败越多等越久（5→10→15s 封顶）。避免对死地址疯狂重连，
 # 也避免每 5 秒给 sing-box 灌一轮僵死连接（用户那边就是日志被刷爆）。
+# ⛔ 这套只用于**从来没连上过**的地址（新建的格子/对端没开）。曾经出过画面的
+#    连接走 FAST_RETRY_MS（见上）—— 那是抖动，不是死地址，别混为一谈。
 RETRY_BASE_MS = 5000
 RETRY_MAX_MS = 15000
 
@@ -330,6 +351,10 @@ class MjpegView(QWidget):
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._retry_once)
         self._retry_count = 0
+        # ⛔ 曾经出过画面 = 这条链路是活的。断流按"抖动"处理（300ms 快速重连），
+        #    而不是按"死地址"处理（5s 退避）。两者体感差 20 倍。
+        #    只在这里初始化，收到帧时置 True，stop() 时复位。
+        self._ever_frame = False
         self._recreate_every = 3
         self._teardown_delay = QTimer(self)
         self._teardown_delay.setSingleShot(True)
@@ -814,7 +839,9 @@ class MjpegView(QWidget):
             self._set_status_error()
         self.update()
         self._abort_reply()
-        self._teardown_delay.start(400)
+        # ⛔ 抖动恢复要快：出过画面的链路 100ms 就重连（原来 400ms 是为
+        #    "每 3 次失败彻底重建底层连接"留的余量，快速档不需要等这么久）。
+        self._teardown_delay.start(100 if self._ever_frame else 400)
         self._last_frame_ts = time.time()      # 别每秒都重连一次
 
     def stop(self) -> None:
@@ -829,6 +856,9 @@ class MjpegView(QWidget):
         self._scaled_key = None
         self._stalled = False
         self._last_frame_ts = 0.0
+        # ⛔ stop() 是真停（关格子/换机器），链路知识作废：下次重连按"没连过"
+        #    处理。注意 start()（换档重连）**不**清这个标志 —— 那是同一台机器。
+        self._ever_frame = False
         self._set_status_error()
         self.update()
 
@@ -962,6 +992,9 @@ class MjpegView(QWidget):
         self._maybe_rescale()
         self._set_status_ok()
         self._retry_count = 0
+        # ⛔ 出过画面 = 这条链路活着。之后再断就走 300ms 快速重连（抖动语义），
+        #    而不是 5s 退避（死地址语义）。这一行是"无线不反复黑屏"的关键。
+        self._ever_frame = True
         self._fail_kind = ""          # 连上了就翻篇，别让旧失败原因影响文案
         self._diag_reason = ""        # 同理，诊断结论作废（下次真断了再查）
         self.setToolTip("")
@@ -995,14 +1028,26 @@ class MjpegView(QWidget):
         self._retry_timer.start(self._retry_delay_ms())
 
     def _retry_delay_ms(self) -> int:
-        """失败越多等越久（5 → 10 → 15s 封顶）。
+        """重连等待：**区分抖动和真死**（2026-12-07）。
 
-        ⛔ 原先固定 5s：对死地址每 5 秒灌一轮连接，sing-box 里堆了上千条
-        SYN_SENT、日志被刷爆（用户那边就是这个现象）。收到帧时 `_retry_count`
-        归零，所以正常链路恢复依然是最快 5s —— 退避只惩罚"一直连不上"。
+        ⛔ 原来只有一套 5→10→15s 退避。它防住了"对死地址疯狂重连"（原本的目的，
+           sing-box 日志被刷爆），但把**链路抖动**也一起惩罚了：WiFi 抖一下 →
+           断流 → 黑 5.4 秒 → 再抖一下 → 又黑 5.4 秒。用户体感就是"网络非常差"，
+           而同一台机器上 UU/ToDesk 毫无感觉（它们丢包不重连，自然不黑）。
+        拆成两套：
+          · 从来没出过画面（新格子 / 对端没开 / 真死了）→ 原退避，防地址风暴；
+          · 出过画面（链路是活的，断 = 抖动）→ 300ms 起，最多 2.5s；
+            连续失败 FAST_RETRY_TRIES 次才认命、转保守退避。
+        注意 `_retry_count` 在收到帧时归零，所以恢复正常后立刻回到 300ms 档。
         """
         n = max(0, int(self._retry_count))
-        return min(RETRY_BASE_MS * (2 ** min(n, 2)), RETRY_MAX_MS)
+        if self._ever_frame and n < FAST_RETRY_TRIES:
+            if n <= 0:
+                return FAST_RETRY_MS
+            return min(FAST_RETRY_MS * (2 ** n), FAST_RETRY_MAX_MS)
+        # 连续失败太多次（或从没连上过）→ 当死地址，保守退避
+        m = n - FAST_RETRY_TRIES if self._ever_frame else n
+        return min(RETRY_BASE_MS * (2 ** min(max(0, m), 2)), RETRY_MAX_MS)
 
     def _retry_once(self) -> None:
         if not self._want_play:
@@ -1011,7 +1056,9 @@ class MjpegView(QWidget):
         self._set_status_connecting()
         if self._reply is not None:
             self._abort_reply()        # 每 3 次失败彻底重建底层连接
-        self._teardown_delay.start(400)
+        # ⛔ 抖动恢复要快：出过画面的链路 100ms 就重连（原来 400ms 是为
+        #    "每 3 次失败彻底重建底层连接"留的余量，快速档不需要等这么久）。
+        self._teardown_delay.start(100 if self._ever_frame else 400)
 
     # ---- 坐标换算：控件坐标 -> 归一化 0..1（letterbox 也要扣掉） ----
     def norm_xy(self, pos) -> tuple:
