@@ -40,9 +40,15 @@ def client_name() -> str:
     if _CLIENT_NAME is None:
         try:
             import socket as _s
-            _CLIENT_NAME = (_s.gethostname() or "")[:64]
+            raw = (_s.gethostname() or "").strip()
+            # ⛔⛔ HTTP 头只允许 latin-1：中文计算机名（「客厅电脑」这类极常见）
+            #    会让 http.client.putheader 抛 UnicodeEncodeError —— 而这条
+            #    异常发生在发送线程里，表现是**所有键鼠指令静默发不出去**，
+            #    被控端还显示"没人控制"。非 ASCII 一律剔掉，剔空了就退回 PC。
+            ascii_only = "".join(ch for ch in raw if ord(ch) < 128).strip()
+            _CLIENT_NAME = (ascii_only or "PC")[:64]
         except Exception:
-            _CLIENT_NAME = ""
+            _CLIENT_NAME = "PC"
     return _CLIENT_NAME
 
 

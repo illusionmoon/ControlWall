@@ -3392,6 +3392,10 @@ def status_dict() -> dict:
         # 版本与程序名（2026-10-22 墙「更新被控端」用：按 exe 名匹配要推的
         # 新包、按 build 识别新旧。加字段只改 status_dict 一处 —— 同源铁律）
         "build": _build_id(), "exe": _exe_name(),
+        # 手机网页控制端的入口（2026-12-07）。放在 /status 里是为了
+        # 「可发现」：被控端面板和墙都能直接把它显示成可点的地址，
+        # 而不是让用户猜「手机上该输什么」。
+        "mobile": "/m",
     } | desktop_probe()
 
 
@@ -3926,6 +3930,22 @@ def _open_loopback():
         raise
 
 
+def _mobile_page() -> bytes:
+    """手机控制页（内嵌单文件 HTML，见 agent/mobile_web.py）。
+
+    ⛔ 双路导入：agent.py 既被 exe 当包内模块加载（from . import），
+       也会被 GUI/判据直接 import（此时没有父包）。缺哪条路都会让
+       `/m` 变成 500，而手机用户只会看到一片白。
+    ⛔ 这一页**只发 /input 的 op**，注入实现一份都不复制 —— 网页里另写
+       一套"怎么点鼠标"必然和主控端走偏（同源铁律）。
+    """
+    try:
+        from . import mobile_web as _MW
+    except Exception:
+        import mobile_web as _MW
+    return _MW.render_html()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -4024,8 +4044,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _html(self, body: bytes, code: int = 200) -> None:
+        """吐一整页 HTML（手机控制页）。
+
+        ⛔ 必须 Cache-Control: no-store：手机浏览器（尤其微信/UC 内置内核）
+           对同地址页面缓存极凶，改了页面却还是旧版 —— 现场表现为
+           "更新了被控端，手机还是老界面"。
+        """
+        self.send_response(code)
+        for k, v in self._cors({"Content-Type": "text/html; charset=utf-8"}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        # 手机网页控制端：`/m` 是正式地址，`/` 和 `/mobile` 也给同一页。
+        # ⛔ 给 `/` 是为了"少打几个字"：用户在手机浏览器里通常只会输
+        #    http://192.168.1.111:27610 —— 不给页面的话他看到的是一段 404
+        #    JSON，然后就来问"网页打不开"。这一页本身不含任何权限判断，
+        #    真正的门禁在 handle_input 的 --token。
+        if path in ("/m", "/m/", "/mobile", "/"):
+            self._html(_mobile_page())
+            return
         if path == "/stream":
             self._stream()
         elif path == "/snapshot":

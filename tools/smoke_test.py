@@ -1307,6 +1307,33 @@ except Exception as _e:
     check("★ 扫描添加判据套件", False, str(_e))
 
 # ============================================================
+# ★ 手机网页控制端（2026-12-07）：
+#   用户现场：「我在局域网手机上也想控制被控端 是用网页吗」
+#   事实：被控端原来没有任何网页界面 —— 手机浏览器只能看 /stream 的 MJPEG，
+#   一条操作都发不出去。本次加内嵌单页（agent/mobile_web.py + GET /m）。
+#   判据 A 离线可跑：零外部资源（现场没外网）/ 只走 /input / **网页用到的 op
+#   和服务端认的 kind 逐个对齐**（AST 读服务端源码，不抄清单）/ 键名真调
+#   _resolve_key 验 / 客户端名纯 ASCII / 口令错按 !r.ok 判（服务端回 400）。
+#        B 真 agent：/m 与 / 都是同一页、未知路径仍 404、POST 真落到
+#          handle_input 且 /status.controls 里出现 iPhone-Web（同一条链路）。
+#        C 真 agent 带 --token：页面可访问但无口令/错口令被拒、对口令放行。
+#   ⛔ 反向验证：注释掉 /m 路由 → B1/B2/B4/C1 FAIL；把 !r.ok 改回 403 → A10 FAIL。
+# ============================================================
+try:
+    import subprocess as _sp8m
+    _t8m = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "_t_mobile_web.py")
+    _r8m = _sp8m.run([sys.executable, _t8m], capture_output=True, text=True,
+                     timeout=300, env=_child_env())
+    check("★ 手机网页控制（内嵌单页·op/键名同源·口令门禁·零外网依赖）",
+          _r8m.returncode == 0,
+          (_r8m.stdout or "").strip().splitlines()[-1] if _r8m.stdout else "")
+    check("★ 手机网页判据脚本 stderr 必须干净",
+          not (_r8m.stderr or "").strip(), (_r8m.stderr or "")[:200])
+except Exception as _e:
+    check("★ 手机网页判据套件", False, str(_e))
+
+# ============================================================
 # ★ 宏编辑 / 热键 / 录制最小化（2026-10-29）：load_meta 往返、
 #   bind_hotkeys 可重入（重绑不叠挂、空串真解绑）、录制过滤热键键、
 #   agent.set_macro_hotkeys、面板双列/最小化/恢复/热键框、

@@ -1021,6 +1021,15 @@ class AgentWindow(QMainWindow):
         self.lb_pad = QLabel("-")
         self.lb_keys = QLabel("-")
         self.lb_lan = QLabel("-")
+        # 手机网页控制端（2026-12-07）：用户问「手机上想控制被控端，是用网页吗」——
+        # 答案是这个地址，但**必须由面板说出来**，否则他得记住 /m 这种路径。
+        # 可选中复制：手机浏览器手打 IP 很容易打错一位。
+        self.lb_mobile = QLabel("-")
+        self.lb_mobile.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lb_mobile.setToolTip(
+            "手机/平板连同一个局域网，用浏览器打开这个地址就能看画面并操作。\n"
+            "点在哪就点在哪（也可切「触摸板」模式：滑动移光标、轻点=左键、双指滚动、长按=右键）。\n"
+            "⚠ 没设控制口令时，局域网内任何设备都能打开它。")
         self.lb_fw = QLabel("-")
         self.lb_autostart = QLabel("-")
         self.lb_mac = QLabel("-")
@@ -1038,7 +1047,8 @@ class AgentWindow(QMainWindow):
         for k, v in (("服务：", self.lb_state), ("本机屏幕：", self.lb_screen),
                      ("采集后端：", self.lb_backend), ("注入层级：", self.lb_input),
                      ("被控端手柄：", self.lb_pad), ("当前按住：", self.lb_keys),
-                     ("主控机填这个：", self.lb_lan), ("防火墙：", self.lb_fw),
+                     ("主控机填这个：", self.lb_lan),
+                     ("手机网页控制：", self.lb_mobile), ("防火墙：", self.lb_fw),
                      ("开机自启：", self.lb_autostart),
                      ("远程唤醒：", self.lb_mac)):
             f.addRow(k, v)
@@ -1221,8 +1231,14 @@ class AgentWindow(QMainWindow):
             bc = getattr(A, "_BEACON", None)
             disc = "可被扫描发现" if (bc is not None and bc.running) else "不可被发现"
             self.lb_lan.setText(f"{ip}:{port}（{disc}）")
+            # 手机地址只在服务真跑着时给：服务停了还显示个链接，
+            # 用户手机上打开就是"无法访问"，反而以为功能坏了。
+            self.lb_mobile.setText(
+                f"http://{ip}:{port}/m　（手机浏览器打开，点哪控哪）"
+                if _SRV is not None else "（服务未启动）")
         except Exception:
             self.lb_lan.setText("-")
+            self.lb_mobile.setText("-")
         # 远程唤醒：主控端靠 MAC 发魔术包叫醒这台机器。这里显示 MAC，
         # 同时把"还得在网卡/BIOS 里开 WoL"这个前提写在 tooltip 里 ——
         # 否则用户点了唤醒没反应，就会以为功能坏了（实际是机器没开 WoL）。
