@@ -22,6 +22,9 @@ dist/
 Thumbs.db
 Desktop.ini
 
+# 运行时本地配置（墙的主机列表，含各机 IP 与口令，不进版本库）
+CameraWall-hosts.json
+
 # Gradle 构建缓存
 android/.gradle/
 android/local.properties
